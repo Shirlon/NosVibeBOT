@@ -12,4 +12,5 @@ nosvibebot-plugin-damage-meter = { path = "../damage-meter" }
 nosvibebot-plugin-event-timers = { path = "../event-timers" }
 nosvibebot-plugin-fishing = { path = "../fishing" }
 nosvibebot-plugin-minigames = { path = "../minigames" }
+nosvibebot-plugin-mobbing = { path = "../mobbing" }
 nosvibebot-plugin-team-arena = { path = "../team-arena" }

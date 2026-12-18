@@ -15,6 +15,7 @@ pub fn all() -> Vec<Registered> {
         Registered::new("event-timers", include_str!("../../event-timers/plugin.toml"), nosvibebot_plugin_event_timers::plugin),
         Registered::new("fishing", include_str!("../../fishing/plugin.toml"), nosvibebot_plugin_fishing::plugin),
         Registered::new("minigames", include_str!("../../minigames/plugin.toml"), nosvibebot_plugin_minigames::plugin),
+        Registered::new("mobbing", include_str!("../../mobbing/plugin.toml"), nosvibebot_plugin_mobbing::plugin),
         Registered::new("team-arena", include_str!("../../team-arena/plugin.toml"), nosvibebot_plugin_team_arena::plugin),
     ]
 }
@@ -24,6 +25,6 @@ mod tests {
     #[test]
     fn every_plugin_has_a_manifest_of_its_own() {
         let ids: Vec<String> = super::all().into_iter().map(|plugin| plugin.manifest.id).collect();
-        assert_eq!(ids, ["damage-meter", "event-timers", "fishing", "minigames", "team-arena"]);
+        assert_eq!(ids, ["damage-meter", "event-timers", "fishing", "minigames", "mobbing", "team-arena"]);
     }
 }
