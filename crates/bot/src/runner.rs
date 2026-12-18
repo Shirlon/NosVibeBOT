@@ -147,6 +147,7 @@ enum Step {
 struct World {
     player: Player,
     map_id: u32,
+    map_name: String,
     /// The cells of the map's portals: a walk that ends on one goes through.
     portals: Vec<Area>,
     monsters: Vec<Monster>,
@@ -162,6 +163,7 @@ struct World {
 /// Where the bot stands on the map it is on.
 struct Place {
     map_id: u32,
+    map_name: String,
     /// The points of the route this progress is about; empty without a route.
     points: Vec<RoutePoint>,
     index: usize,
@@ -425,14 +427,35 @@ impl<R: Fn(&str)> Bot<R> {
             return Ok(Step::Continue);
         }
 
-        let route = config.routes.iter().find(|route| route.map_id == world.map_id && !route.points.is_empty());
+        let name = world.map_name.trim();
+        let route = (!name.is_empty())
+            .then(|| {
+                config.routes.iter().find(|route| {
+                    route.map_id == world.map_id
+                        && !route.points.is_empty()
+                        && !route.map_name.trim().is_empty()
+                        && route.map_name.trim().eq_ignore_ascii_case(name)
+                })
+            })
+            .flatten()
+            .or_else(|| config.routes.iter().find(|route| route.map_id == world.map_id && !route.points.is_empty()));
         let points = route.map(|route| route.points.as_slice()).unwrap_or_default();
         let mut place = match self.place.take() {
-            Some(place) if place.map_id == world.map_id && place.points == points => place,
+            Some(place) if place.map_id == world.map_id && place.map_name == world.map_name && place.points == points => place,
             // The Amulet of Return took the character to another map: a route walked once is done.
-            Some(Place { map_id, phase: Phase::Return(Homing { dance: Some(_), .. }), .. })
-                if map_id != world.map_id
-                    && config.routes.iter().find(|route| route.map_id == map_id).is_some_and(|route| !route.repeat) =>
+            Some(Place { map_id, map_name, phase: Phase::Return(Homing { dance: Some(_), .. }), .. })
+                if (map_id != world.map_id || map_name != world.map_name)
+                    && config
+                        .routes
+                        .iter()
+                        .find(|route| {
+                            route.map_id == map_id
+                                && (map_name.trim().is_empty()
+                                    || route.map_name.trim().is_empty()
+                                    || route.map_name.trim().eq_ignore_ascii_case(map_name.trim()))
+                        })
+                        .or_else(|| config.routes.iter().find(|route| route.map_id == map_id))
+                        .is_some_and(|route| !route.repeat) =>
             {
                 return Ok(Step::Finished);
             }
@@ -559,7 +582,7 @@ impl<R: Fn(&str)> Bot<R> {
             true => lenient(call::<api::companions::List>(self.link.as_ref(), ()).await)?.unwrap_or_default(),
         };
         let portals = map.portals.iter().map(|portal| portal.area).collect();
-        Ok(Some(World { player, map_id: map.id, portals, monsters, items, companions, skills, companion_skills }))
+        Ok(Some(World { player, map_id: map.id, map_name: map.name, portals, monsters, items, companions, skills, companion_skills }))
     }
 
     /// Uses the first item whose rule applies now.
@@ -1081,6 +1104,7 @@ impl Place {
         let nearest = (0..points.len()).min_by(|a, b| from(&points[*a]).total_cmp(&from(&points[*b])));
         Self {
             map_id: world.map_id,
+            map_name: world.map_name.clone(),
             points: points.to_vec(),
             index: nearest.unwrap_or(0),
             goal: None,
@@ -1440,5 +1464,34 @@ mod tests {
         let left: Vec<u32> = game.world.lock().unwrap().monsters.iter().map(|monster| monster.id).collect();
         assert_eq!(left, vec![3]);
         assert!(game.called("player.walk").is_empty(), "nothing made it leave where it stood");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routes_sharing_a_map_id_are_matched_by_map_name() {
+        let game = FakeGame::new();
+        {
+            let mut world = game.world.lock().unwrap();
+            world.map.id = 2644;
+            world.map.name = "Celestial Spire 3".into();
+        }
+        let config = BotConfig {
+            routes: vec![
+                Route {
+                    map_name: "Celestial Spire 2".into(),
+                    points: vec![RoutePoint::new(20, 10, PointKind::Walk)],
+                    repeat: false,
+                    ..Route::new(2644)
+                },
+                Route {
+                    map_name: "Celestial Spire 3".into(),
+                    points: vec![RoutePoint::new(30, 12, PointKind::Walk)],
+                    repeat: false,
+                    ..Route::new(2644)
+                },
+            ],
+            ..BotConfig::default()
+        };
+        play(&game, config).await.unwrap();
+        assert_eq!(game.world.lock().unwrap().player.position, Position { x: 30, y: 12 });
     }
 }
