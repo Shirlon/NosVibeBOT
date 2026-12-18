@@ -1005,6 +1005,11 @@ select.field[data-missing] {
   fill: currentColor;
 }
 
+.sortable[data-dragging] {
+  user-select: none;
+  cursor: grabbing;
+}
+
 .sortable > li[data-dragged] {
   border-color: var(--focus);
   background: var(--card-hi);
@@ -1017,6 +1022,8 @@ select.field[data-missing] {
   min-height: 28px;
   border-radius: 6px;
   cursor: grab;
+  touch-action: none;
+  user-select: none;
   background: radial-gradient(circle, var(--faint) 1.2px, transparent 1.7px) center / 6px 6px;
   background-clip: content-box;
   padding: 8px 2px;

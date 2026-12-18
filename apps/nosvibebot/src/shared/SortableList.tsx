@@ -1,4 +1,5 @@
-import { type ReactNode, useState } from 'react'
+import { type KeyboardEvent, type PointerEvent, type ReactNode, useEffect, useRef, useState } from 'react'
+import { moved, targetIndexForY } from './sortable.ts'
 
 interface Props<T> {
   items: T[]
@@ -11,51 +12,127 @@ interface Props<T> {
   'aria-label'?: string
 }
 
-/** `items` with the one at `from` moved to `to`. */
-function moved<T>(items: T[], from: number, to: number): T[] {
-  const next = [...items]
-  next.splice(to, 0, ...next.splice(from, 1))
-  return next
+interface ActiveDrag {
+  pointerId: number
+  from: number
+  over: number
 }
 
 /**
- * A list whose rows are put in order by dragging them by their handle. While a row is
- * dragged the others make room for it, so what is seen is what a drop would give.
+ * A list whose rows are put in order by dragging them by their handle (or with the arrow
+ * keys while focused on the handle). Uses pointer events rather than HTML5 drag-and-drop so
+ * reordering works reliably inside an elevated WebView2 window.
  */
 export function SortableList<T>({ items, keyOf, onReorder, children, className, ...rest }: Props<T>) {
-  // Where the dragged row came from and where it is held now.
   const [drag, setDrag] = useState<{ from: number; over: number }>()
+  const listRef = useRef<HTMLOListElement>(null)
+  const dragRef = useRef<ActiveDrag | null>(null)
+  const latestRef = useRef({ items, onReorder })
+  useEffect(() => {
+    latestRef.current = { items, onReorder }
+  })
+
+  const isDragging = drag !== undefined
+
+  useEffect(() => {
+    if (!isDragging) return
+
+    const finish = (commit: boolean) => {
+      const active = dragRef.current
+      if (!active) return
+      dragRef.current = null
+      const list = listRef.current
+      if (list) {
+        try {
+          if (list.hasPointerCapture(active.pointerId)) list.releasePointerCapture(active.pointerId)
+        } catch {
+          // Ignore if capture was already released.
+        }
+      }
+      setDrag(undefined)
+      if (commit && active.from !== active.over) {
+        const { items: current, onReorder: reorder } = latestRef.current
+        reorder(moved(current, active.from, active.over))
+      }
+    }
+
+    const onPointerMove = (e: globalThis.PointerEvent) => {
+      const active = dragRef.current
+      if (!active || e.pointerId !== active.pointerId) return
+      const list = listRef.current
+      if (!list) return
+      const rows = Array.from(list.children, (el) => el.getBoundingClientRect())
+      const nextOver = targetIndexForY(rows, active.over, e.clientY)
+      if (nextOver !== active.over) {
+        active.over = nextOver
+        setDrag({ from: active.from, over: nextOver })
+      }
+    }
+
+    const onPointerUp = (e: globalThis.PointerEvent) => {
+      if (dragRef.current?.pointerId === e.pointerId) finish(true)
+    }
+
+    const onPointerCancel = (e: globalThis.PointerEvent) => {
+      if (dragRef.current?.pointerId === e.pointerId) finish(false)
+    }
+
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') finish(false)
+    }
+
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [isDragging])
+
+  const startDrag = (index: number) => (e: PointerEvent<HTMLSpanElement>) => {
+    if (e.button !== 0 || items.length < 2) return
+    e.preventDefault()
+    e.stopPropagation()
+    const list = listRef.current
+    if (list) {
+      try {
+        list.setPointerCapture(e.pointerId)
+      } catch {
+        // Synthetic or unsupported pointer capture: window listeners still handle the drag.
+      }
+    }
+    dragRef.current = { pointerId: e.pointerId, from: index, over: index }
+    setDrag({ from: index, over: index })
+  }
+
+  const onHandleKeyDown = (index: number) => (e: KeyboardEvent<HTMLSpanElement>) => {
+    if (e.key === 'ArrowUp' && index > 0) {
+      e.preventDefault()
+      onReorder(moved(items, index, index - 1))
+    } else if (e.key === 'ArrowDown' && index < items.length - 1) {
+      e.preventDefault()
+      onReorder(moved(items, index, index + 1))
+    }
+  }
+
   const shown = drag ? moved(items, drag.from, drag.over) : items
 
   return (
-    <ol className={`sortable ${className ?? ''}`} {...rest}>
+    <ol ref={listRef} className={`sortable ${className ?? ''}`} data-dragging={isDragging || undefined} {...rest}>
       {shown.map((item, index) => (
-        <li
-          key={keyOf(item)}
-          data-dragged={(drag && index === drag.over) || undefined}
-          onDragOver={(e) => {
-            if (!drag) return
-            e.preventDefault() // allows the drop
-            if (drag.over !== index) setDrag({ ...drag, over: index })
-          }}
-          onDrop={(e) => {
-            e.preventDefault()
-            if (drag && drag.from !== drag.over) onReorder(shown)
-            setDrag(undefined)
-          }}
-        >
+        <li key={keyOf(item)} data-dragged={(drag && index === drag.over) || undefined}>
           <span
             className="grip"
-            draggable
-            title="Drag to reorder"
-            onDragStart={(e) => {
-              e.dataTransfer.effectAllowed = 'move'
-              // The whole row follows the pointer, not just its handle.
-              const row = e.currentTarget.parentElement
-              if (row) e.dataTransfer.setDragImage(row, 12, 12)
-              setDrag({ from: index, over: index })
-            }}
-            onDragEnd={() => setDrag(undefined)}
+            role="button"
+            tabIndex={0}
+            aria-label="Drag to reorder"
+            title="Drag or use arrow keys to reorder"
+            onPointerDown={startDrag(index)}
+            onKeyDown={onHandleKeyDown(index)}
           />
           {children(item, index)}
         </li>
