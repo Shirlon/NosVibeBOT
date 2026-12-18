@@ -2444,13 +2444,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "nosvibebot-plugin-minigames"
+name = "nosvibebot-plugin-event-timers"
 version = "0.1.0"
 dependencies = [
  "nosvibebot-plugin-api",
  "serde",
  "serde_json",
  "tokio",
+ "windows",
 ]
 
 [[package]]
@@ -2459,7 +2460,7 @@ version = "0.1.0"
 dependencies = [
  "nosvibebot-plugin-api",
  "nosvibebot-plugin-damage-meter",
- "nosvibebot-plugin-minigames",
+ "nosvibebot-plugin-event-timers",
 ]
 
 [[package]]
