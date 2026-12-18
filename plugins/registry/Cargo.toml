@@ -11,3 +11,4 @@ nosvibebot-plugin-api = { path = "../../crates/plugin-api" }
 nosvibebot-plugin-damage-meter = { path = "../damage-meter" }
 nosvibebot-plugin-fishing = { path = "../fishing" }
 nosvibebot-plugin-minigames = { path = "../minigames" }
+nosvibebot-plugin-team-arena = { path = "../team-arena" }
