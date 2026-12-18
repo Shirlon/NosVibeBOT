@@ -208,7 +208,10 @@ impl Loadout {
         }
         for id in &self.routes {
             if let Some(Config { body: ConfigBody::Route(route), .. }) = find(id)
-                && !bot.routes.iter().any(|known| known.map_id == route.map_id)
+                && !bot
+                    .routes
+                    .iter()
+                    .any(|known| known.map_id == route.map_id && known.map_name.trim().eq_ignore_ascii_case(route.map_name.trim()))
             {
                 bot.routes.push(route.clone());
             }
@@ -277,5 +280,20 @@ mod tests {
         assert!(bot.skills.is_empty());
         assert_eq!(bot.routes, vec![Route::new(2)]);
         assert!(packets.blocked.is_empty());
+    }
+
+    #[test]
+    fn a_loadout_keeps_routes_with_the_same_map_id_when_map_names_differ() {
+        let floor2 = Route { map_name: "Celestial Spire 2".into(), ..Route::new(2644) };
+        let floor2_dup = Route { map_name: " celestial spire 2 ".into(), repeat: false, ..Route::new(2644) };
+        let floor3 = Route { map_name: "Celestial Spire 3".into(), ..Route::new(2644) };
+        let configs = [
+            config("f2", ConfigBody::Route(floor2.clone())),
+            config("f2-dup", ConfigBody::Route(floor2_dup)),
+            config("f3", ConfigBody::Route(floor3.clone())),
+        ];
+        let loadout = Loadout { routes: vec!["f2".into(), "f2-dup".into(), "f3".into()], ..Loadout::default() };
+        let (bot, _) = loadout.assemble(|id| configs.iter().find(|config| config.id == id));
+        assert_eq!(bot.routes, vec![floor2, floor3]);
     }
 }

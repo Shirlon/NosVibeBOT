@@ -46,6 +46,7 @@ interface Props<K extends ConfigKind> {
 }
 
 const mapOf = (config: OwnedConfig) => (config.kind === 'route' ? config.config.mapId : undefined)
+const mapNameOf = (config: OwnedConfig) => (config.kind === 'route' ? (config.config.mapName ?? '').trim().toLowerCase() : '')
 
 /**
  * The config a character plays for one tab: the bar to choose, create and copy
@@ -57,9 +58,16 @@ export function ConfigSlot<K extends ConfigKind>({ kind, bot, source, map, optio
   const loadout = bot.loadout
   if (!loadout || !library.configs) return <p className="muted">{library.error ?? 'Reading the configs…'}</p>
 
-  // What can be chosen here: for a route, the routes of this map.
+  // What can be chosen here: for a route, the routes of this map (and floor name when shared mapId).
+  const currentMapName = (map?.name ?? '').trim().toLowerCase()
   const fitting = library.configs
-    .filter((config) => config.kind === kind && (kind !== 'route' || mapOf(config) === map?.id))
+    .filter((config) => {
+      if (config.kind !== kind) return false
+      if (kind !== 'route') return true
+      if (mapOf(config) !== map?.id) return false
+      const routeMapName = mapNameOf(config)
+      return !currentMapName || !routeMapName || routeMapName === currentMapName
+    })
     .sort((a, b) => a.name.localeCompare(b.name))
   const chosenId =
     kind === 'route'
