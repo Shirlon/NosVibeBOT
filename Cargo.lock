@@ -2455,6 +2455,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nosvibebot-plugin-extended-options"
+version = "0.1.0"
+dependencies = [
+ "nosvibebot-plugin-api",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "nosvibebot-plugin-fishing"
 version = "0.1.0"
 dependencies = [
@@ -2491,6 +2501,7 @@ dependencies = [
  "nosvibebot-plugin-api",
  "nosvibebot-plugin-damage-meter",
  "nosvibebot-plugin-event-timers",
+ "nosvibebot-plugin-extended-options",
  "nosvibebot-plugin-fishing",
  "nosvibebot-plugin-minigames",
  "nosvibebot-plugin-mobbing",

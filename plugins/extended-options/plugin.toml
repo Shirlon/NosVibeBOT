@@ -1,0 +1,5 @@
+name = "Extended options"
+description = "Automatic character revival using Seed of Power, Potion of Salvation, or Potion of Life."
+authors = ["@Shiryuu"]
+category = "utility"
+default_enabled = true
