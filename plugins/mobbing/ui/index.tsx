@@ -77,6 +77,39 @@ function MobbingWindow({ clientId, contribution }: { clientId?: string; contribu
   return <Mobbing initialClient={clientId} detached contribution={contribution} />
 }
 
+function CollapsiblePanel({
+  title,
+  open,
+  onToggle,
+  onPopout,
+  children,
+}: {
+  title: string
+  open: boolean
+  onToggle: () => void
+  onPopout?: () => void
+  children: ReactNode
+}) {
+  return (
+    <section className={styles.sectionCard}>
+      <div className={styles.sectionBar}>
+        <button type="button" className={styles.sectionToggle} aria-expanded={open} onClick={onToggle}>
+          <span className={styles.chevron} data-open={open || undefined}>
+            ▸
+          </span>
+          <h2>{title}</h2>
+        </button>
+        {onPopout && (
+          <Button small tone="line" onClick={onPopout}>
+            Popout ↗
+          </Button>
+        )}
+      </div>
+      {open && <div className={styles.sectionBody}>{children}</div>}
+    </section>
+  )
+}
+
 function Mobbing({
   initialClient = '',
   detached = false,
@@ -94,6 +127,8 @@ function Mobbing({
   const [selection, setSelection] = useState(initialClient)
   const [error, setError] = useState('')
   const [pinned, setPinned] = useState(false)
+  const [statsOpen, setStatsOpen] = useState(true)
+  const [contributionOpen, setContributionOpen] = useState(true)
   const client = clients?.find((entry) => entry.id === selection) ?? clients?.[0]
   const showClients = (found: ClientInfo[]) => {
     setClients(found)
@@ -112,9 +147,9 @@ function Mobbing({
     }
   }, [plugin])
 
-  const open = (contribution: boolean) =>
+  const open = (isContribution: boolean) =>
     plugin
-      .openWindow?.(client?.id ?? '', t(contribution ? 'contribution' : 'stats'), contribution)
+      .openWindow?.(client?.id ?? '', t(isContribution ? 'contribution' : 'stats'), isContribution)
       .catch((reason: unknown) => setError(errorText(reason)))
   const pin = () =>
     plugin.pinWindow?.(!pinned).then(
@@ -146,24 +181,41 @@ function Mobbing({
         </label>
         {!detached && (
           <>
-            <Button tone="line" onClick={() => void open(true)}>
-              {t('contribution')}
-            </Button>
-            <Button tone="line" onClick={() => void open(false)}>
+            <Button tone="line" aria-pressed={statsOpen} onClick={() => setStatsOpen((v) => !v)}>
               {t('stats')}
+            </Button>
+            <Button tone="line" aria-pressed={contributionOpen} onClick={() => setContributionOpen((v) => !v)}>
+              {t('contribution')}
             </Button>
           </>
         )}
       </Toolbar>
       {error && <Notice tone="bad">{error}</Notice>}
-      {detached &&
-        (client?.game ? (
+      {detached ? (
+        client?.game ? (
           <Text.Provider value={text}>
             <Session key={client.id + ':' + client.game.player.id} client={client} contribution={contribution} />
           </Text.Provider>
         ) : (
           clients && <Empty title={t('missing')} />
-        ))}
+        )
+      ) : client?.game ? (
+        <Text.Provider value={text}>
+          <CollapsiblePanel title={t('stats')} open={statsOpen} onToggle={() => setStatsOpen((v) => !v)} onPopout={() => void open(false)}>
+            <Session key={`stats:${client.id}:${client.game.player.id}`} client={client} contribution={false} />
+          </CollapsiblePanel>
+          <CollapsiblePanel
+            title={t('contribution')}
+            open={contributionOpen}
+            onToggle={() => setContributionOpen((v) => !v)}
+            onPopout={() => void open(true)}
+          >
+            <Session key={`contrib:${client.id}:${client.game.player.id}`} client={client} contribution={true} />
+          </CollapsiblePanel>
+        </Text.Provider>
+      ) : (
+        clients && <Empty title={t('missing')} />
+      )}
     </div>
   )
 }

@@ -330,3 +330,60 @@
   margin-inline-start: 6px;
   color: var(--muted);
 }
+
+.sectionCard {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.sectionBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.sectionToggle {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font: inherit;
+  flex: 1;
+  text-align: left;
+}
+
+.sectionToggle h2 {
+  margin: 0;
+  font: 600 15px var(--font-display);
+}
+
+.chevron {
+  display: inline-block;
+  color: var(--muted);
+  transition: transform 140ms ease;
+}
+
+.chevron[data-open] {
+  transform: rotate(90deg);
+  color: var(--accent);
+}
+
+.sectionBody {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}

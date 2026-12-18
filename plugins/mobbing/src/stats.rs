@@ -126,7 +126,7 @@ impl Stats {
     }
 
     pub fn learn_drop(&mut self, item: Item) {
-        self.ground.entry(u64::from(item.id)).or_insert((u32::from(item.vnum), u32::from(item.quantity), false));
+        self.ground.entry(u64::from(item.id)).or_insert((u32::from(item.vnum), item.quantity, false));
         if !item.name.is_empty() {
             self.item(u32::from(item.vnum)).name = Some(item.name);
         }
