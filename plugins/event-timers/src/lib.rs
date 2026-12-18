@@ -199,15 +199,7 @@ const WEEKEND: u8 = (1 << 5) | (1 << 6);
 
 fn event_catalog(hourly_ic_event: bool) -> Vec<EventSpec> {
     let all_hours = |duration_mins, channels| -> Vec<EventSlot> {
-        (0..24u8)
-            .map(|hour| EventSlot {
-                hour,
-                minute: 0,
-                duration_mins,
-                channels,
-                days_mask: EVERY_DAY,
-            })
-            .collect()
+        (0..24u8).map(|hour| EventSlot { hour, minute: 0, duration_mins, channels, days_mask: EVERY_DAY }).collect()
     };
 
     let even_hours = |duration_mins, channels| -> Vec<EventSlot> {
@@ -230,17 +222,9 @@ fn event_catalog(hourly_ic_event: bool) -> Vec<EventSpec> {
             id: "instant-combat",
             name: "Instant Combat",
             category: EventCategory::Combat,
-            note: if hourly_ic_event {
-                "Every hour (00:00 – 23:00 · Event active)"
-            } else {
-                "Every even hour (00:00 – 22:00)"
-            },
+            note: if hourly_ic_event { "Every hour (00:00 – 23:00 · Event active)" } else { "Every even hour (00:00 – 22:00)" },
             weekend_only: false,
-            slots: if hourly_ic_event {
-                all_hours(15, "CH 1–3")
-            } else {
-                even_hours(15, "CH 1–3")
-            },
+            slots: if hourly_ic_event { all_hours(15, "CH 1–3") } else { even_hours(15, "CH 1–3") },
         },
         EventSpec {
             id: "asgobas-ic",

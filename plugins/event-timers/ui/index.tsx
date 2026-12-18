@@ -267,7 +267,7 @@ function Page() {
       {error && <Notice tone="bad">{error}</Notice>}
 
       {latestAlert && (
-        <Notice tone="go">
+        <Notice tone="ok">
           <div className={styles.alertBanner}>
             <span>
               <strong>{latestAlert.title}</strong> — {latestAlert.body}
@@ -283,61 +283,59 @@ function Page() {
         <section className={styles.card}>
           <h4>Server &amp; Timezone</h4>
           <label className={styles.row}>
-         <span>Server</span>
-         <Select
-           className={styles.select}
-           value={customServerMode || !SERVERS.includes(cfg.server) ? '__custom__' : cfg.server}
-           onChange={(e) => {
-             if (e.target.value === '__custom__') {
-               setCustomServerMode(true)
-               setCustomServerDraft(SERVERS.includes(cfg.server) ? '' : cfg.server)
-             } else {
-               setCustomServerMode(false)
-               saveCfg({ server: e.target.value })
-             }
-           }}
-         >
-           {SERVERS.map((srv) => (
-             <option key={srv} value={srv}>
-               {srv}
-             </option>
-           ))}
-           <option value="__custom__">
-             {!SERVERS.includes(cfg.server) && cfg.server ? `Custom (${cfg.server})` : 'Custom…'}
-           </option>
-         </Select>
-       </label>
-       {(customServerMode || !SERVERS.includes(cfg.server)) && (
-         <div className={styles.row}>
-           <span>Custom server name</span>
-           <div className={styles.customServerRow}>
-             <Field
-               className={styles.customServerInput}
-               placeholder="e.g. FrosTale"
-               value={customServerDraft || (SERVERS.includes(cfg.server) ? '' : cfg.server)}
-               onChange={(e) => setCustomServerDraft(e.target.value)}
-               onKeyDown={(e) => {
-                 if (e.key === 'Enter' && customServerDraft.trim()) {
-                   saveCfg({ server: customServerDraft.trim() })
-                   setCustomServerMode(false)
-                 }
-               }}
-             />
-             <Button
-               small
-               tone="line"
-               disabled={!customServerDraft.trim()}
-               onClick={() => {
-                 if (!customServerDraft.trim()) return
-                 saveCfg({ server: customServerDraft.trim() })
-                 setCustomServerMode(false)
-               }}
-             >
-               Apply
-             </Button>
-           </div>
-         </div>
-       )}
+            <span>Server</span>
+            <Select
+              className={styles.select}
+              value={customServerMode || !SERVERS.includes(cfg.server) ? '__custom__' : cfg.server}
+              onChange={(e) => {
+                if (e.target.value === '__custom__') {
+                  setCustomServerMode(true)
+                  setCustomServerDraft(SERVERS.includes(cfg.server) ? '' : cfg.server)
+                } else {
+                  setCustomServerMode(false)
+                  saveCfg({ server: e.target.value })
+                }
+              }}
+            >
+              {SERVERS.map((srv) => (
+                <option key={srv} value={srv}>
+                  {srv}
+                </option>
+              ))}
+              <option value="__custom__">{!SERVERS.includes(cfg.server) && cfg.server ? `Custom (${cfg.server})` : 'Custom…'}</option>
+            </Select>
+          </label>
+          {(customServerMode || !SERVERS.includes(cfg.server)) && (
+            <div className={styles.row}>
+              <span>Custom server name</span>
+              <div className={styles.customServerRow}>
+                <Field
+                  className={styles.customServerInput}
+                  placeholder="e.g. FrosTale"
+                  value={customServerDraft || (SERVERS.includes(cfg.server) ? '' : cfg.server)}
+                  onChange={(e) => setCustomServerDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && customServerDraft.trim()) {
+                      saveCfg({ server: customServerDraft.trim() })
+                      setCustomServerMode(false)
+                    }
+                  }}
+                />
+                <Button
+                  small
+                  tone="line"
+                  disabled={!customServerDraft.trim()}
+                  onClick={() => {
+                    if (!customServerDraft.trim()) return
+                    saveCfg({ server: customServerDraft.trim() })
+                    setCustomServerMode(false)
+                  }}
+                >
+                  Apply
+                </Button>
+              </div>
+            </div>
+          )}
           <label className={styles.row}>
             <span>Display timezone</span>
             <Select className={styles.select} value={tzSelectValue} onChange={(e) => onTzChange(e.target.value)}>
@@ -351,12 +349,9 @@ function Page() {
             </Select>
           </label>
           <label className={styles.row}>
-         <span>Hourly Instant Combat event (every hour)</span>
-         <Switch
-           checked={cfg.hourlyIcEvent}
-           onChange={(e) => saveCfg({ hourlyIcEvent: e.target.checked })}
-         />
-       </label>
+            <span>Hourly Instant Combat event (every hour)</span>
+            <Switch checked={cfg.hourlyIcEvent} onChange={(e) => saveCfg({ hourlyIcEvent: e.target.checked })} />
+          </label>
           <span className={styles.hint}>
             Runs in the background without injecting any game client. Server schedule automatically tracks CET/CEST daylight saving.
           </span>
