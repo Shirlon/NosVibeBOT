@@ -12,6 +12,7 @@ use nosvibebot_plugin_api::Registered;
 pub fn all() -> Vec<Registered> {
     vec![
         Registered::new("damage-meter", include_str!("../../damage-meter/plugin.toml"), nosvibebot_plugin_damage_meter::plugin),
+        Registered::new("extended-options", include_str!("../../extended-options/plugin.toml"), nosvibebot_plugin_extended_options::plugin),
     ]
 }
 
@@ -20,6 +21,6 @@ mod tests {
     #[test]
     fn every_plugin_has_a_manifest_of_its_own() {
         let ids: Vec<String> = super::all().into_iter().map(|plugin| plugin.manifest.id).collect();
-        assert_eq!(ids, ["damage-meter"]);
+        assert_eq!(ids, ["damage-meter", "extended-options"]);
     }
 }
