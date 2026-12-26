@@ -13,5 +13,7 @@ nosvibebot-plugin-event-timers = { path = "../event-timers" }
 nosvibebot-plugin-extended-options = { path = "../extended-options" }
 nosvibebot-plugin-fishing = { path = "../fishing" }
 nosvibebot-plugin-minigames = { path = "../minigames" }
+nosvibebot-plugin-miniland-buffer = { path = "../miniland-buffer" }
 nosvibebot-plugin-mobbing = { path = "../mobbing" }
+nosvibebot-plugin-pet-trainer = { path = "../pet-trainer" }
 nosvibebot-plugin-team-arena = { path = "../team-arena" }

@@ -2485,12 +2485,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "nosvibebot-plugin-miniland-buffer"
+version = "0.1.0"
+dependencies = [
+ "nosvibebot-plugin-api",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "nosvibebot-plugin-mobbing"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "nosvibebot-plugin-api",
  "serde",
+ "tokio",
+]
+
+[[package]]
+name = "nosvibebot-plugin-pet-trainer"
+version = "0.1.0"
+dependencies = [
+ "nosvibebot-plugin-api",
+ "png",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
