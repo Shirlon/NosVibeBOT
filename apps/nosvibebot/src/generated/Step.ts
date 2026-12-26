@@ -8,6 +8,8 @@ import type { MonsterKind } from "./MonsterKind";
 import type { PacketDirection } from "./PacketDirection";
 import type { PathPoint } from "./PathPoint";
 import type { Position } from "./Position";
+import type { PromptChoice } from "./PromptChoice";
+import type { TimeSpaceMode } from "./TimeSpaceMode";
 
 /**
  * One card of a macro made of steps.
@@ -20,7 +22,16 @@ member?: string, } | { "type": "kill_monsters", radius: number, monsters?: Array
 /**
  * The map it starts on.
  */
-mapId?: number, mapName?: string, points: Array<PathPoint>, } | { "type": "go_to", character: string, } | { "type": "sync", name: string, } | { "type": "bot_help", help: BotHelp, } | { "type": "fight", 
+mapId?: number, mapName?: string, points: Array<PathPoint>, 
+/**
+ * Fight and clear nearby monsters at each point along the path (useful on dangerous
+ * stun-heavy maps).
+ */
+fightAlongWay?: boolean, 
+/**
+ * Combat radius in cells when `fight_along_way` is enabled (0 = Combat config radius).
+ */
+fightRadius?: number, } | { "type": "go_to", character: string, } | { "type": "sync", name: string, } | { "type": "bot_help", help: BotHelp, } | { "type": "fight", 
 /**
  * Cells around the character; 0 is the radius of the combat config.
  */
@@ -32,4 +43,20 @@ timeoutSeconds: number, } | { "type": "start_time_space", timeoutSeconds: number
 /**
  * Only leaves, without taking the reward.
  */
-leaveOnly?: boolean, };
+leaveOnly?: boolean, } | { "type": "clear_time_space", stone?: Position, mode: TimeSpaceMode, requiredItem?: GameRef, requiredCount?: number, 
+/**
+ * Maximum time in seconds for the whole Time-Space (0 = default 900 s).
+ */
+timeoutSeconds: number, } | { "type": "npc_run", npc: GameRef, command: string, } | { "type": "answer_prompt", choice: PromptChoice, contains?: string, timeoutSeconds: number, } | { "type": "interact_object", target: GameRef, radius: number, } | { "type": "claim_quest_reward", 
+/**
+ * Quest ID to claim (0 = auto-claim completed main/active quest).
+ */
+questId?: number, 
+/**
+ * Quest log slot (0 = auto-detect from quest log / default main slot 1; 1..5 = explicit slot).
+ */
+slot?: number, } | { "type": "run_macro", macroId: string, macroName?: string, 
+/**
+ * How many times to retry the sub-macro if it fails (0 = no retries).
+ */
+retryTimes?: number, };

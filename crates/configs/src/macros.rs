@@ -205,10 +205,16 @@ impl MacroConfig {
                     // Each of these sends packets of its own (see the timespace and dialogs API).
                     Step::SendPacket { .. }
                     | Step::SkipDialogs { .. }
+                    | Step::NpcRun { .. }
+                    | Step::AnswerPrompt { .. }
+                    | Step::InteractObject { .. }
+                    | Step::ClaimQuestReward { .. }
+                    | Step::RunMacro { .. }
                     | Step::EnterTimeSpace { .. }
                     | Step::StartTimeSpace { .. }
                     | Step::PullLevers { .. }
-                    | Step::FinishTimeSpace { .. } => all.push(Permission::Packets),
+                    | Step::FinishTimeSpace { .. }
+                    | Step::ClearTimeSpace { .. } => all.push(Permission::Packets),
                     _ => {}
                 }),
             }
@@ -313,7 +319,8 @@ fn permissions_of_lua(source: &str) -> Vec<Permission> {
     let mut found = Vec::new();
     if calls("packets", &["send", "fake_receive"])
         || calls("dialogs", &["skip"])
-        || calls("timespace", &["enter", "start", "pull_levers", "reward", "leave"])
+        || calls("quests", &["claim_reward"])
+        || calls("timespace", &["enter", "start", "pull_levers", "reward", "leave", "clear"])
     {
         found.push(Permission::Packets);
     }
@@ -480,6 +487,36 @@ fn is_zero(value: &u16) -> bool {
     *value == 0
 }
 
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// How `Step::ClearTimeSpace` handles rooms inside a Time-Space.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum TimeSpaceMode {
+    /// Fight monsters in every room, pull levers, wait for locked portals, and explore until exit.
+    #[default]
+    ClearAll,
+    /// Only fight when portals are locked (or when collecting a required item); otherwise rush through open portals.
+    RushToExit,
+}
+
+/// Which button of a confirmation prompt (`dlgi` / `dlg` / `qna` / `qnamli` / `rp`) to answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum PromptChoice {
+    #[default]
+    Yes,
+    No,
+}
+
 /// Whom a skill of a step is cast on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -617,6 +654,13 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         map_name: String,
         points: Vec<PathPoint>,
+        /// Fight and clear nearby monsters at each point along the path (useful on dangerous
+        /// stun-heavy maps).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fight_along_way: bool,
+        /// Combat radius in cells when `fight_along_way` is enabled (0 = Combat config radius).
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        fight_radius: u8,
     },
     /// Walks up to another character of the macro, if it is on the same map.
     GoTo {
@@ -750,6 +794,69 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         leave_only: bool,
     },
+    /// Enters and clears a Time-Space automatically using live `rsfn`/`rsfp` room grids and
+    /// `gp` portal lock states, pulling levers, fighting rooms, optionally collecting a required
+    /// item before taking the exit, and claiming the reward (`rsel` + `escape`).
+    #[serde(rename_all = "camelCase")]
+    ClearTimeSpace {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        stone: Option<Position>,
+        #[serde(default)]
+        mode: TimeSpaceMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        required_item: Option<GameRef>,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        required_count: u32,
+        /// Maximum time in seconds for the whole Time-Space (0 = default 900 s).
+        #[serde(default)]
+        timeout_seconds: u32,
+    },
+    /// Walks to the nearest NPC of a kind and sends an NPC dialog action packet
+    /// (e.g. `n_run 14 0`), automatically filling in the live NPC entity id.
+    NpcRun {
+        npc: GameRef,
+        command: String,
+    },
+    /// Waits for a confirmation prompt (`dlgi` / `dlg` / `qna` / `qnamli` / `rp`) and answers Yes or No.
+    #[serde(rename_all = "camelCase")]
+    AnswerPrompt {
+        #[serde(default)]
+        choice: PromptChoice,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        contains: String,
+        #[serde(default)]
+        timeout_seconds: u32,
+    },
+    /// Walks to matching ground items or NPCs (quest objects) and interacts with them,
+    /// waiting for and completing any `delay` / `guri 5` progress bar.
+    InteractObject {
+        target: GameRef,
+        #[serde(default)]
+        radius: u8,
+    },
+    /// Claims the reward of a completed quest from the Quest window (`qt 4 <slot>`),
+    /// allowing the next quest in the chain to begin.
+    #[serde(rename_all = "camelCase")]
+    ClaimQuestReward {
+        /// Quest ID to claim (0 = auto-claim completed main/active quest).
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        quest_id: u32,
+        /// Quest log slot (0 = auto-detect from quest log / default main slot 1; 1..5 = explicit slot).
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        slot: u8,
+    },
+    /// Runs another saved macro from the library on this character and waits for it to finish.
+    #[serde(rename_all = "camelCase")]
+    RunMacro {
+        macro_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        macro_name: String,
+        /// How many times to retry the sub-macro if it fails (0 = no retries).
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        retry_times: u32,
+    },
 }
 
 fn yes() -> bool {
@@ -865,6 +972,20 @@ pub enum Check {
         not: bool,
     },
     Dead {
+        #[serde(default)]
+        not: bool,
+    },
+    /// Whether the character currently has quest `quest_id` active (0 = any active quest).
+    #[serde(rename_all = "camelCase")]
+    HasQuest {
+        quest_id: u32,
+        #[serde(default)]
+        not: bool,
+    },
+    /// Whether quest `quest_id` has all objectives completed (0 = current main quest).
+    #[serde(rename_all = "camelCase")]
+    QuestCompleted {
+        quest_id: u32,
         #[serde(default)]
         not: bool,
     },

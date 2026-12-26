@@ -1,0 +1,205 @@
+name: 'Act 2.1 — Part 1 (Start -> TS 56)'
+description: 'Start in Western Krem (Map 20). Sets respawn at Teleportation Tower, talks to Koaren Chief (Q3000), collects 2x Fruit Juice at Fruit Tree, washes Shinebone Statue (Q3001), inspects Broken Shinebone Statue (Q3002), talks to Colly (Q3003), and walks to TS 56 stone (33, 113).'
+kind: macro
+config:
+  api: 1
+  trigger:
+    type: manual
+  characters:
+    - name: Character
+      bot:
+        items: true
+        fight: false
+        pickUp: false
+        route: false
+      program:
+        type: steps
+        steps:
+          - type: skip_dialogs
+            skip: true
+          - type: log
+            text: '[Act 2.1 Part 1] Setting respawn point at Western Krem Teleportation Tower...'
+          - type: wait_for_map
+            mapId: 20
+            mapName: Western Krem
+            timeoutSeconds: 15
+          - type: npc_run
+            npc:
+              vnum: 955
+              name: Teleportation Tower
+              icon: 8955
+            command: 'n_run 15 1'
+          - type: wait
+            ms: 1200
+
+          - type: log
+            text: "[Q3000] Entering Chief's Cave (Map 87) to talk to Koaren Chief..."
+          - type: walk_path
+            mapId: 20
+            mapName: Western Krem
+            points:
+              - x: 0
+                y: 0
+                portal: true
+                to: 87
+          - type: wait_for_map
+            mapId: 87
+            mapName: "Chief's Cave"
+            timeoutSeconds: 30
+          - type: interact_object
+            target:
+              vnum: 392
+              name: Koaren Chief
+              icon: 8392
+            radius: 0
+          - type: wait
+            ms: 1500
+          - type: claim_quest_reward
+            questId: 3000
+          - type: wait
+            ms: 1000
+
+          - type: log
+            text: '[Q3001] Going to Peak of Mt. Krem (Map 22, West) for 2x Fruit Juice & Shinebone Statue...'
+          - type: walk_path
+            mapId: 87
+            mapName: "Chief's Cave"
+            points:
+              - x: 0
+                y: 0
+                portal: true
+                to: 20
+              - x: 0
+                y: 0
+                portal: true
+                to: 22
+          - type: wait_for_map
+            mapId: 22
+            mapName: Peak of Mt. Krem
+            timeoutSeconds: 45
+          - type: while
+            checks:
+              - type: item_count
+                item:
+                  vnum: 1199
+                  name: Fruit Juice
+                  icon: 1199
+                cmp: below
+                value: 2
+            steps:
+              - type: interact_object
+                target:
+                  vnum: 914
+                  name: Fruit Tree
+                  icon: 8914
+                radius: 0
+              - type: wait
+                ms: 1200
+          - type: interact_object
+            target:
+              vnum: 906
+              name: Shinebone Statue
+              icon: 8906
+            radius: 0
+          - type: wait
+            ms: 1500
+
+          - type: log
+            text: '[Q3002] Going via Western Krem -> Eastern Krem -> Peak (East) to Broken Shinebone Statue...'
+          - type: walk_path
+            mapId: 22
+            mapName: Peak of Mt. Krem
+            points:
+              - x: 0
+                y: 0
+                portal: true
+                to: 20
+              - x: 0
+                y: 0
+                portal: true
+                to: 21
+              - x: 0
+                y: 0
+                portal: true
+                to: 22
+          - type: wait_for_map
+            mapId: 22
+            mapName: Peak of Mt. Krem
+            timeoutSeconds: 60
+          - type: interact_object
+            target:
+              vnum: 917
+              name: Broken Shinebone Statue
+              icon: 8917
+            radius: 0
+          - type: wait
+            ms: 1500
+
+          - type: log
+            text: "[Q3003] Returning to Chief's Cave (Map 87) to talk to Colly..."
+          - type: walk_path
+            mapId: 22
+            mapName: Peak of Mt. Krem
+            points:
+              - x: 0
+                y: 0
+                portal: true
+                to: 21
+              - x: 0
+                y: 0
+                portal: true
+                to: 20
+              - x: 0
+                y: 0
+                portal: true
+                to: 87
+          - type: wait_for_map
+            mapId: 87
+            mapName: "Chief's Cave"
+            timeoutSeconds: 60
+          - type: interact_object
+            target:
+              vnum: 393
+              name: Colly
+              icon: 8393
+            radius: 0
+          - type: wait
+            ms: 1500
+          - type: claim_quest_reward
+            questId: 3003
+          - type: wait
+            ms: 1000
+
+          - type: log
+            text: '[Q3004] Entering and clearing TS 56 (33, 113) for 5x Sticky Clay...'
+          - type: walk_path
+            mapId: 87
+            mapName: "Chief's Cave"
+            points:
+              - x: 0
+                y: 0
+                portal: true
+                to: 20
+          - type: wait_for_map
+            mapId: 20
+            mapName: Western Krem
+            timeoutSeconds: 30
+          - type: clear_time_space
+            stone:
+              x: 33
+              y: 113
+            mode: clear_all
+            requiredItem:
+              vnum: 1200
+              name: Sticky Clay
+              icon: 1200
+            requiredCount: 5
+            timeoutSeconds: 600
+          - type: wait_for_map
+            mapId: 20
+            mapName: Western Krem
+            timeoutSeconds: 20
+          - type: claim_quest_reward
+            questId: 3004
+          - type: notify
+            text: 'Act 2.1 Part 1 + TS 56 finished! Ready to run Part 2.'
