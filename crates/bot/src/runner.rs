@@ -597,10 +597,18 @@ impl<R: Fn(&str)> Bot<R> {
     /// Goes for the nearest item the drop config wants, if there is one and nothing comes
     /// first. Answers whether the bot is busy with an item, so does nothing else this time.
     async fn pick_up(&mut self, config: &BotConfig, drops: &DropConfig, world: &World) -> Result<bool> {
+        // Time-space levers (before & after pulling) live on the ground as `Entity::Item`
+        // and cannot be picked up with `player.pickUp`; trying wastes retries on Blacklist mode.
+        const TS_MAP_OBJECTS: [u16; 4] = [1000, 1045, 1053, 1054];
+
         if self.items_map != world.map_id {
             self.items_map = world.map_id;
             self.unreachable_items.clear();
             self.pickup = None;
+        } else if !self.unreachable_items.is_empty() {
+            // Prune IDs that are no longer on the ground (also handles Time-Space room transitions
+            // that share the same map ID).
+            self.unreachable_items.retain(|id| world.items.iter().any(|it| it.id == *id));
         }
         let here = world.player.position;
         if !drops.during_fight && !enemies_around(config, world, here).is_empty() {
@@ -609,7 +617,8 @@ impl<R: Fn(&str)> Bot<R> {
 
         let me = world.player.id;
         let wanted = |item: &&Item| {
-            drops.wants(u32::from(item.vnum))
+            !TS_MAP_OBJECTS.contains(&item.vnum)
+                && drops.wants(u32::from(item.vnum))
                 && (drops.others || item.owner_id.is_none_or(|owner| owner == me))
                 && !self.unreachable_items.contains(&item.id)
                 && distance(item.position, here) <= f32::from(drops.radius)

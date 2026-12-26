@@ -23,6 +23,7 @@ mod ctx;
 mod dialogs;
 mod hold;
 mod host;
+mod quests;
 mod sandbox;
 mod timespace;
 
@@ -105,6 +106,8 @@ pub struct ClientShared {
     held: Mutex<hold::Held>,
     /// Taken while the DLL is told what is held, so that changes reach it in order.
     holds_sync: tokio::sync::Mutex<()>,
+    /// Active & completed quest state observed from `qstlist` and `qsti` packets.
+    quests: Mutex<quests::QuestTracker>,
 }
 
 #[derive(Default)]
@@ -185,6 +188,7 @@ impl ClientShared {
             skipping: Mutex::default(),
             held: Mutex::default(),
             holds_sync: tokio::sync::Mutex::default(),
+            quests: Mutex::default(),
         }
     }
 
@@ -479,6 +483,9 @@ fn bot_configs(host: &dyn Host, body: &MacroConfig, clients: &[String]) -> Resul
 
 /// Runs a script to its end.
 async fn execute(ctx: Arc<Ctx>, source: String) -> LuaResult<()> {
+    if source.contains("quests.") {
+        ctx.ensure_quest_capture();
+    }
     let lua = sandbox::new_vm(ctx.guard.clone(), |lua| api::install(lua, ctx.clone()))?;
     let function = sandbox::compile(&lua, &source)?;
     ctx.guard.waited();
@@ -795,6 +802,11 @@ impl Macros {
     /// Hands packets of a client to its macros that wait for them.
     pub fn packets(&self, client_id: &str, packets: &[Packet]) {
         let Some(client) = self.clients.lock().unwrap().get(client_id).cloned() else { return };
+        for packet in packets {
+            if packet.text.starts_with("qstlist") || packet.text.starts_with("qsti") || packet.text.starts_with("qr ") {
+                client.quests.lock().unwrap().observe(packet);
+            }
+        }
         if client.packets.receiver_count() == 0 {
             return;
         }

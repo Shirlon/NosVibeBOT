@@ -15,7 +15,7 @@ use nosvibebot_configs::macros::{BotHelp, LogLevel, Permission};
 use nosvibebot_game::{Bag, Entity, Map, Player, Skill};
 use tokio::sync::watch;
 
-use super::{ClientShared, Clients, dialogs::SkipSlot, host::Host, shared_of, timespace::StarterSlot};
+use super::{ClientShared, Clients, PacketListener, dialogs::SkipSlot, host::Host, shared_of, timespace::StarterSlot};
 use nosvibebot_bot::Directive;
 use nosvibebot_link::{CallFailure, ErrorCode, GameLink, api, call};
 
@@ -263,6 +263,8 @@ pub struct Ctx {
     /// The score of the time-space the run is in (the server's `score`, which ends it), once
     /// a step saw it come and until its reward is taken.
     pub score: Mutex<Option<String>>,
+    /// Keeps packet capture active while a macro checks quest state (`qstlist` / `qsti`).
+    quest_listener: Mutex<Option<PacketListener>>,
     cache: Mutex<Cache>,
 }
 
@@ -294,6 +296,7 @@ impl Ctx {
             dialogs: Mutex::default(),
             starter: Mutex::default(),
             score: Mutex::default(),
+            quest_listener: Mutex::default(),
             cache: Mutex::default(),
         }
     }
@@ -472,6 +475,15 @@ impl Ctx {
 
     pub fn holder(&self) -> String {
         self.run.as_ref().map(|run| run.run_id.clone()).unwrap_or_default()
+    }
+
+    /// Ensures packet capture stays active on this character's client so `qstlist` / `qsti`
+    /// quest progress packets are observed throughout the run.
+    pub fn ensure_quest_capture(&self) {
+        let mut slot = self.quest_listener.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(self.packets.listen(self.host.clone()));
+        }
     }
 }
 

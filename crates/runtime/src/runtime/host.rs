@@ -177,6 +177,21 @@ impl Host for RuntimeHost {
         })
     }
 
+    fn script_dialog(&self, client_id: &str, script_id: u32, step_id: u32) -> BoxFuture<'static, Option<u32>> {
+        let files = self.0.game_dir(client_id).ok().map(|data_dir| self.0.images.files(data_dir));
+        Box::pin(async move {
+            let files = files?;
+            match tokio::task::spawn_blocking(move || files.scripts()).await {
+                Ok(Ok(scripts)) => scripts.talk_dialog(script_id, step_id),
+                Ok(Err(e)) => {
+                    tracing::warn!("cannot read the quest scripts of the game files: {e}");
+                    None
+                }
+                Err(_) => None,
+            }
+        })
+    }
+
     fn report(&self, event: MacroEvent) {
         match event {
             MacroEvent::Changed { client_id, armed, runs } => {

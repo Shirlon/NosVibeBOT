@@ -44,8 +44,8 @@ export const STEP_KINDS: StepKind[] = [
     type: 'walk_path',
     label: 'Walk a route',
     group: 'Move',
-    hint: 'Walk through points and portals picked on the map, without stopping between them.',
-    create: () => ({ type: 'walk_path', points: [] }),
+    hint: 'Walk through points and portals picked on the map, optionally fighting monsters along the way.',
+    create: () => ({ type: 'walk_path', points: [], fightAlongWay: false, fightRadius: 0 }),
   },
   {
     type: 'map_steps',
@@ -153,6 +153,48 @@ export const STEP_KINDS: StepKind[] = [
     group: 'Time-space',
     hint: 'Once the time-space is over (walk onto its last portal right before this), take the reward and leave.',
     create: () => ({ type: 'finish_time_space' }),
+  },
+  {
+    type: 'clear_time_space',
+    label: 'Clear time-space (auto)',
+    group: 'Time-space',
+    hint: 'Enters the stone, explores rooms via rsfn/rsfp, clears mobs/levers, optionally collects a required item before exiting, and claims the reward.',
+    create: () => ({ type: 'clear_time_space', mode: 'clear_all', timeoutSeconds: 600 }),
+  },
+  {
+    type: 'npc_run',
+    label: 'NPC dialog action',
+    group: 'Time-space',
+    hint: 'Walk to an NPC by vnum and send a choice/quest action (e.g. n_run 14 0), filling in its live entity ID automatically.',
+    create: () => ({ type: 'npc_run', npc: { vnum: 0, name: '' }, command: 'n_run 14 0' }),
+  },
+  {
+    type: 'answer_prompt',
+    label: 'Answer confirmation prompt',
+    group: 'Time-space',
+    hint: 'Wait for a Yes/No popup (dlgi / dlg / qna / qnamli / rp) such as accepting a quest or Wings of Return and answer Yes or No.',
+    create: () => ({ type: 'answer_prompt', choice: 'yes', timeoutSeconds: 15 }),
+  },
+  {
+    type: 'interact_object',
+    label: 'Interact with quest object',
+    group: 'Time-space',
+    hint: 'Walk to matching ground items or NPCs (quest objects) and interact with them, completing any progress bar.',
+    create: () => ({ type: 'interact_object', target: { vnum: 0, name: '' }, radius: 0 }),
+  },
+  {
+    type: 'claim_quest_reward',
+    label: 'Claim quest reward',
+    group: 'Time-space',
+    hint: 'Click "Reward" in the Quest window (qt 4 <slot>) so completed quests pay out and the next quest starts.',
+    create: () => ({ type: 'claim_quest_reward', questId: 0, slot: 0 }),
+  },
+  {
+    type: 'run_macro',
+    label: 'Run sub-macro',
+    group: 'Decide',
+    hint: 'Run another saved macro from your library and wait for it to finish, with optional retries on failure.',
+    create: () => ({ type: 'run_macro', macroId: '', retryTimes: 0 }),
   },
   {
     type: 'wait',
@@ -397,8 +439,9 @@ export function stepText(step: Step): string {
       return `Pick up items within ${step.radius} cells`
     case 'walk_path': {
       const portals = step.points.filter((point) => point.portal).length
-      if (step.points.length === 0) return 'Walk a route'
-      return `Walk a route of ${step.points.length - portals} points${portals ? `, ${portals} portal${portals > 1 ? 's' : ''}` : ''}`
+      const fightSuffix = step.fightAlongWay ? ' (fight along way)' : ''
+      if (step.points.length === 0) return `Walk a route${fightSuffix}`
+      return `Walk a route of ${step.points.length - portals} points${portals ? `, ${portals} portal${portals > 1 ? 's' : ''}` : ''}${fightSuffix}`
     }
     case 'go_to':
       return `Go to ${step.character || 'a character'}`
@@ -442,6 +485,26 @@ export function stepText(step: Step): string {
       return step.radius > 0 ? `Pull the levers within ${step.radius} cells` : 'Pull the levers'
     case 'finish_time_space':
       return step.leaveOnly ? 'Leave the time-space' : 'Take the reward and leave'
+    case 'clear_time_space': {
+      const at = step.stone ? ` at ${step.stone.x}, ${step.stone.y}` : ''
+      const mode = step.mode === 'rush_to_exit' ? 'rush to exit' : 'clear rooms'
+      const req = step.requiredItem?.vnum ? `, collect ${step.requiredCount ?? 1}× ${refName(step.requiredItem, 'item')}` : ''
+      return `Clear time-space${at} (${mode}${req})`
+    }
+    case 'npc_run':
+      return `Run “${step.command || '…'}” on ${refName(step.npc, 'an NPC')}`
+    case 'answer_prompt': {
+      const choice = step.choice === 'no' ? 'No' : 'Yes'
+      return step.contains ? `Answer ${choice} to prompt containing “${step.contains}”` : `Answer ${choice} to next prompt`
+    }
+    case 'interact_object':
+      return `Interact with ${refName(step.target, 'object')}${step.radius > 0 ? ` within ${step.radius} cells` : ''}`
+    case 'claim_quest_reward':
+      if ((step.slot ?? 0) > 0) return `Claim quest reward (slot ${step.slot})`
+      if ((step.questId ?? 0) > 0) return `Claim reward for quest #${step.questId}`
+      return 'Claim completed quest reward'
+    case 'run_macro':
+      return `Run sub-macro “${step.macroName || step.macroId || '…'}”${(step.retryTimes ?? 0) > 0 ? ` (retry up to ${step.retryTimes}×)` : ''}`
   }
 }
 
@@ -476,6 +539,8 @@ export const CHECK_KINDS: CheckKind[] = [
   { type: 'bot_running', label: 'Bot is running', create: () => ({ type: 'bot_running', not: false }) },
   { type: 'resting', label: 'Character sits', create: () => ({ type: 'resting', not: false }) },
   { type: 'dead', label: 'Character is dead', create: () => ({ type: 'dead', not: false }) },
+  { type: 'has_quest', label: 'Has active quest', create: () => ({ type: 'has_quest', questId: 0, not: false }) },
+  { type: 'quest_completed', label: 'Quest completed', create: () => ({ type: 'quest_completed', questId: 0, not: false }) },
 ]
 
 export const checkKindOf = (type: CheckType) => CHECK_KINDS.find((kind) => kind.type === type) ?? CHECK_KINDS[0]!
@@ -518,6 +583,14 @@ export function checkText(check: Check): string {
       return not('sitting', 'not sitting')
     case 'dead':
       return not('dead', 'alive')
+    case 'has_quest': {
+      const q = check.questId > 0 ? `quest #${check.questId}` : 'an active quest'
+      return not(`has ${q}`, `does not have ${q}`)
+    }
+    case 'quest_completed': {
+      const q = check.questId > 0 ? `quest #${check.questId}` : 'main quest'
+      return not(`${q} completed`, `${q} not completed`)
+    }
     case 'of':
       return `${check.character}: ${checkText(check.check)}`
   }
@@ -571,7 +644,20 @@ export function permissionsOf(config: MacroConfig): Permission[] {
 }
 
 /** The steps that send packets of their own. */
-const PACKET_STEPS: StepType[] = ['send_packet', 'skip_dialogs', 'enter_time_space', 'start_time_space', 'pull_levers', 'finish_time_space']
+const PACKET_STEPS: StepType[] = [
+  'send_packet',
+  'skip_dialogs',
+  'enter_time_space',
+  'start_time_space',
+  'pull_levers',
+  'finish_time_space',
+  'clear_time_space',
+  'npc_run',
+  'answer_prompt',
+  'interact_object',
+  'claim_quest_reward',
+  'run_macro',
+]
 
 /** A macro that does nothing yet. */
 export function emptyMacro(): MacroConfig {

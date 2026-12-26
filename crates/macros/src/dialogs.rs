@@ -26,6 +26,9 @@ use nosvibebot_link::{api, call};
 
 /// The header of the packet that opens (or, with entity id -1, closes) an NPC dialog.
 const NPC_REQ: &str = "npc_req";
+/// The header of the packet that advances a client quest script (`tutorial.dat`), which may
+/// open a story cutscene dialog (`talk <dialog_id>`) locally without an `npc_req`.
+const SCRIPT: &str = "script";
 
 /// Who skips the dialogs of a client.
 #[derive(Default)]
@@ -125,8 +128,9 @@ impl ClientShared {
         if first {
             // Listening first: a dialog dropped before the skipper listens would be lost.
             let listener = self.listen(host.clone());
-            let hold = self.hold(host.clone(), PacketRule { direction: PacketDirection::Received, header: NPC_REQ.into() }).await?;
-            let task = tokio::spawn(answer_dialogs(listener, hold, host, self.clone()));
+            let hold_npc = self.hold(host.clone(), PacketRule { direction: PacketDirection::Received, header: NPC_REQ.into() }).await?;
+            let hold_script = self.hold(host.clone(), PacketRule { direction: PacketDirection::Received, header: SCRIPT.into() }).await?;
+            let task = tokio::spawn(answer_dialogs(listener, hold_npc, hold_script, host, self.clone()));
             let mut skipping = self.skipping.lock().unwrap();
             match skipping.users.is_empty() {
                 // Every user went away meanwhile.
@@ -134,7 +138,10 @@ impl ClientShared {
                 false => skipping.task = Some(task.abort_handle()),
             }
         }
-        self.dialog_log(LogLevel::Info, format!("Skipping NPC dialogs: the DLL drops every '{NPC_REQ}' before the game sees it"));
+        self.dialog_log(
+            LogLevel::Info,
+            format!("Skipping NPC dialogs & quest scripts: the DLL drops '{NPC_REQ}' and '{SCRIPT}' before the game sees them"),
+        );
         Ok(skip)
     }
 }
@@ -144,6 +151,14 @@ impl ClientShared {
 fn opened(text: &str) -> Option<(&str, &str, u32)> {
     match text.trim_end().split(' ').collect::<Vec<_>>().as_slice() {
         [NPC_REQ, kind, id, dialog, ..] if *id != "-1" && id.parse::<i64>().is_ok() => Some((kind, id, dialog.parse().ok()?)),
+        _ => None,
+    }
+}
+
+/// Parses a server `script <script_id> <step_id>` packet.
+fn script_step(text: &str) -> Option<(u32, u32)> {
+    match text.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [SCRIPT, sid, step] => Some((sid.parse().ok()?, step.parse().ok()?)),
         _ => None,
     }
 }
@@ -182,7 +197,13 @@ fn shown(packet: &Packet) -> String {
 
 /// Answers or shows the dialogs the hold drops, for as long as the task runs, and writes in
 /// the log each step of it.
-async fn answer_dialogs(mut listener: PacketListener, _hold: PacketHold, host: Arc<dyn Host>, client: Arc<ClientShared>) {
+async fn answer_dialogs(
+    mut listener: PacketListener,
+    _hold_npc: PacketHold,
+    _hold_script: PacketHold,
+    host: Arc<dyn Host>,
+    client: Arc<ClientShared>,
+) {
     let mut follow_up: Option<FollowUp> = None;
     loop {
         let next = match &follow_up {
@@ -211,11 +232,58 @@ async fn answer_dialogs(mut listener: PacketListener, _hold: PacketHold, host: A
                 false => follow.more += 1,
             }
         }
-        if packet.direction != PacketDirection::Received || packet.text.split(' ').next() != Some(NPC_REQ) {
+        if packet.direction != PacketDirection::Received || packet.injected {
             continue;
         }
-        // What is handed back to the game comes by again, injected.
-        if packet.injected {
+        let header = packet.text.split(' ').next();
+        if header == Some(SCRIPT) {
+            if !packet.blocked {
+                continue;
+            }
+            let Some(link) = host.link(&client.client_id) else {
+                continue;
+            };
+            if let Some((sid, step)) = script_step(&packet.text)
+                && let Some(dialog_id) = host.script_dialog(&client.client_id, sid, step).await
+                && let Some(command) = host.dialog_answer(&client.client_id, dialog_id).await
+            {
+                let self_id = host.clients().into_iter().find(|c| c.id == client.client_id).and_then(|c| c.game.map(|g| g.player.id));
+                let mut sent_ok = true;
+                if let Some(pid) = self_id {
+                    let reply = format!("{command} 1 {pid}");
+                    if let Err(e) =
+                        call::<api::packets::Inject>(&*link, api::packets::InjectParams { direction: PacketDirection::Sent, text: reply })
+                            .await
+                    {
+                        client.dialog_log(LogLevel::Warn, format!("Could not send script dialog reply: {e}"));
+                        sent_ok = false;
+                    }
+                }
+                let ack = format!("script 0 {sid} {step}");
+                if let Err(e) =
+                    call::<api::packets::Inject>(&*link, api::packets::InjectParams { direction: PacketDirection::Sent, text: ack.clone() })
+                        .await
+                {
+                    client.dialog_log(LogLevel::Warn, format!("Could not send '{ack}': {e}"));
+                    sent_ok = false;
+                }
+                if sent_ok {
+                    client.dialog_log(
+                        LogLevel::Info,
+                        format!("Skipped script ({sid}, {step}) talk dialog {dialog_id}: sent '{command}' + '{ack}'"),
+                    );
+                }
+                continue;
+            }
+            // Non-talk script steps (`quest`, `q_complete`, `q_pay`, `target`, …) pass through to the game silently.
+            let _ = call::<api::packets::Inject>(
+                &*link,
+                api::packets::InjectParams { direction: PacketDirection::Received, text: packet.text.clone() },
+            )
+            .await;
+            continue;
+        }
+        if header != Some(NPC_REQ) {
             continue;
         }
         if !packet.blocked {
@@ -296,5 +364,13 @@ mod tests {
         // No dialog named.
         assert_eq!(opened("npc_req 1 8126030"), None);
         assert_eq!(opened("npc_reqx 1 2 3"), None);
+    }
+
+    #[test]
+    fn parses_script_packets() {
+        assert_eq!(script_step("script 12 10"), Some((12, 10)));
+        assert_eq!(script_step("script 12 310\n"), Some((12, 310)));
+        assert_eq!(script_step("script 0 12 10"), None);
+        assert_eq!(script_step("script 4 3000 12 20"), None);
     }
 }

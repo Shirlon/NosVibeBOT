@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { STEP_GROUPS, STEP_KINDS, type StepGroup, innerLists, sizeOf, stepKindOf } from './model.ts'
 import type { BotAction, BotHelp, CastTarget, PacketDirection, Step, StepType } from '../../protocol.ts'
 import { Icon } from '@nosvibebot/ui'
+import { useLibrary } from '../configs/library.ts'
 import { SortableList } from '../../shared/SortableList.tsx'
 import { ChecksEditor } from './ChecksEditor.tsx'
 import { CellInput, MapInput, MonsterList, NumberInput, Select, TextInput, useEnv } from './inputs.tsx'
@@ -419,7 +420,31 @@ function StepFields({ step, onChange }: { step: Step; onChange: (step: Step) => 
         </>
       )
     case 'walk_path':
-      return null
+      return (
+        <>
+          <Select
+            label="Combat along path"
+            value={step.fightAlongWay ? 'fight' : 'walk'}
+            options={[
+              ['walk', 'just walk'],
+              ['fight', 'fight along the way'],
+            ]}
+            onChange={(value) => onChange({ ...step, fightAlongWay: value === 'fight' })}
+          />
+          {step.fightAlongWay && (
+            <>
+              <span className="muted">radius</span>
+              <NumberInput
+                label="Fight radius in cells; 0 uses your Combat config"
+                value={step.fightRadius ?? 0}
+                max={100}
+                onChange={(fightRadius) => onChange({ ...step, fightRadius: Math.round(fightRadius) })}
+              />
+              <span className="muted">{(step.fightRadius ?? 0) === 0 ? 'cells (Combat config)' : 'cells'}</span>
+            </>
+          )}
+        </>
+      )
     case 'go_to':
       return <OtherCharacter value={step.character} onChange={(character) => onChange({ ...step, character })} />
     case 'sync':
@@ -643,7 +668,182 @@ function StepFields({ step, onChange }: { step: Step; onChange: (step: Step) => 
           onChange={(value) => onChange({ ...step, leaveOnly: value === 'leave' || undefined })}
         />
       )
+    case 'clear_time_space':
+      return (
+        <>
+          <Select
+            label="Stone"
+            value={step.stone ? 'at' : 'here'}
+            options={[
+              ['here', 'already inside'],
+              ['at', 'from stone at'],
+            ]}
+            onChange={(value) => onChange({ ...step, stone: value === 'at' ? (step.stone ?? { x: 0, y: 0 }) : undefined })}
+          />
+          {step.stone && <CellInput x={step.stone.x} y={step.stone.y} onChange={(stone) => onChange({ ...step, stone })} />}
+          <Select
+            label="Mode"
+            value={step.mode ?? 'clear_all'}
+            options={[
+              ['clear_all', 'clear rooms'],
+              ['rush_to_exit', 'rush to exit'],
+            ]}
+            onChange={(mode) => onChange({ ...step, mode })}
+          />
+          <span className="muted">item</span>
+          <RefPicker
+            kind="item"
+            value={step.requiredItem ?? { vnum: 0, name: '' }}
+            onChange={(requiredItem) =>
+              onChange({
+                ...step,
+                requiredItem: requiredItem.vnum > 0 ? requiredItem : undefined,
+                requiredCount: requiredItem.vnum > 0 ? Math.max(1, step.requiredCount ?? 1) : 0,
+              })
+            }
+          />
+          {step.requiredItem && step.requiredItem.vnum > 0 && (
+            <>
+              <span className="muted">×</span>
+              <NumberInput
+                label="Required item count before taking exit"
+                value={step.requiredCount ?? 1}
+                min={1}
+                max={999}
+                onChange={(requiredCount) => onChange({ ...step, requiredCount: Math.max(1, Math.round(requiredCount)) })}
+              />
+            </>
+          )}
+          {timeout(step.timeoutSeconds, (timeoutSeconds) => onChange({ ...step, timeoutSeconds }))}
+        </>
+      )
+    case 'npc_run':
+      return (
+        <>
+          <RefPicker kind="npc" value={step.npc} onChange={(npc) => onChange({ ...step, npc })} />
+          <TextInput
+            grow
+            label="NPC action command"
+            placeholder="n_run 14 0"
+            value={step.command}
+            onChange={(command) => onChange({ ...step, command })}
+          />
+        </>
+      )
+    case 'answer_prompt':
+      return (
+        <>
+          <Select
+            label="Choice"
+            value={step.choice ?? 'yes'}
+            options={[
+              ['yes', 'Yes (Confirm)'],
+              ['no', 'No (Cancel)'],
+            ]}
+            onChange={(choice) => onChange({ ...step, choice })}
+          />
+          <TextInput
+            grow
+            label="Containing (optional)"
+            placeholder="e.g. #n_run or #guri (blank = any prompt)"
+            value={step.contains ?? ''}
+            onChange={(contains) => onChange({ ...step, contains: contains || undefined })}
+          />
+          {timeout(step.timeoutSeconds, (timeoutSeconds) => onChange({ ...step, timeoutSeconds }))}
+        </>
+      )
+    case 'interact_object':
+      return (
+        <>
+          <RefPicker kind="item" value={step.target} onChange={(target) => onChange({ ...step, target })} />
+          <span className="muted">within</span>
+          <NumberInput
+            label="Radius in cells; 0 is the whole map"
+            value={step.radius}
+            max={255}
+            onChange={(radius) => onChange({ ...step, radius: Math.round(radius) })}
+          />
+          <span className="muted">{step.radius === 0 ? 'cells (whole map)' : 'cells'}</span>
+        </>
+      )
+    case 'claim_quest_reward':
+      return (
+        <>
+          <Select
+            label="Quest slot"
+            value={String(step.slot ?? 0)}
+            options={[
+              ['0', 'Auto (completed / main slot 1)'],
+              ['1', 'Slot 1 (Main quest)'],
+              ['2', 'Slot 2 (Side quest)'],
+              ['3', 'Slot 3'],
+              ['4', 'Slot 4'],
+              ['5', 'Slot 5 (Flower)'],
+            ]}
+            onChange={(v) => onChange({ ...step, slot: Number(v) })}
+          />
+          {(step.slot ?? 0) === 0 && (
+            <>
+              <span className="muted">quest #</span>
+              <NumberInput
+                label="Quest ID (0 = any completed / main quest)"
+                value={step.questId ?? 0}
+                max={100_000}
+                wide
+                onChange={(questId) => onChange({ ...step, questId: Math.round(questId) })}
+              />
+              {(step.questId ?? 0) === 0 && <span className="muted small">(0: auto)</span>}
+            </>
+          )}
+        </>
+      )
+    case 'run_macro':
+      return (
+        <>
+          <SubMacroSelect
+            macroId={step.macroId}
+            macroName={step.macroName}
+            onChange={(macroId, macroName) => onChange({ ...step, macroId, macroName })}
+          />
+          <span className="muted">retry</span>
+          <NumberInput
+            label="Times to retry if sub-macro fails (0 = no retries)"
+            value={step.retryTimes ?? 0}
+            max={99}
+            onChange={(retryTimes) => onChange({ ...step, retryTimes: Math.round(retryTimes) })}
+          />
+          <span className="muted">{(step.retryTimes ?? 0) === 0 ? 'times (off)' : '× on fail'}</span>
+        </>
+      )
   }
+}
+
+function SubMacroSelect({
+  macroId,
+  macroName,
+  onChange,
+}: {
+  macroId: string
+  macroName?: string
+  onChange: (macroId: string, macroName?: string) => void
+}) {
+  const library = useLibrary()
+  const macros = (library.configs ?? []).filter((c) => c.kind === 'macro').sort((a, b) => a.name.localeCompare(b.name))
+  const options: [string, string][] = [['', '— Select saved macro —'], ...macros.map((m): [string, string] => [m.id, m.name])]
+  if (macroId && !macros.some((m) => m.id === macroId)) {
+    options.push([macroId, macroName || `${macroId} (missing)`])
+  }
+  return (
+    <Select
+      label="Sub-macro to run"
+      value={macroId}
+      options={options}
+      onChange={(id) => {
+        const found = macros.find((m) => m.id === id)
+        onChange(id, found?.name)
+      }}
+    />
+  )
 }
 
 /** Whom a skill is cast on: the character, the nearest enemy, or another character of the macro. */

@@ -13,6 +13,7 @@ mod entry;
 mod grid;
 mod image;
 mod path;
+mod scripts;
 mod text;
 
 use std::{
@@ -27,6 +28,7 @@ pub use dialogs::Dialogs;
 pub use entry::{CatalogEntry, CatalogKind, ImageRef};
 pub use grid::MapGrid;
 pub use path::{MAX_LEG, Spot};
+pub use scripts::Scripts;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -55,6 +57,7 @@ pub struct GameFiles {
     /// By language code; read on first use, and kept.
     catalogs: Mutex<HashMap<String, Arc<Catalog>>>,
     dialogs: OnceLock<Arc<Dialogs>>,
+    scripts: OnceLock<Arc<Scripts>>,
 }
 
 impl GameFiles {
@@ -66,6 +69,7 @@ impl GameFiles {
             map_cells: OnceLock::new(),
             catalogs: Mutex::default(),
             dialogs: OnceLock::new(),
+            scripts: OnceLock::new(),
         }
     }
 
@@ -127,6 +131,19 @@ impl GameFiles {
         let (_, payload) = records.first().ok_or(Error::Malformed { path, reason: "no npctalk.dat" })?;
         let dialogs = Arc::new(Dialogs::parse(&text::dat_rows(payload)));
         Ok(self.dialogs.get_or_init(|| dialogs).clone())
+    }
+
+    /// The quest script `talk` steps (`tutorial.dat`), mapping `(script_id, step_id)` to a
+    /// dialog id in `npctalk.dat`. Read on first use, and kept.
+    pub fn scripts(&self) -> Result<Arc<Scripts>> {
+        if let Some(scripts) = self.scripts.get() {
+            return Ok(scripts.clone());
+        }
+        let path = self.data_dir.join(catalog::DATA);
+        let records = text::read_records(&path, |name| name.eq_ignore_ascii_case("tutorial.dat"))?;
+        let (_, payload) = records.first().ok_or(Error::Malformed { path, reason: "no tutorial.dat" })?;
+        let scripts = Arc::new(Scripts::parse(&text::dat_rows(payload)));
+        Ok(self.scripts.get_or_init(|| scripts).clone())
     }
 
     /// The code of some installed language file.

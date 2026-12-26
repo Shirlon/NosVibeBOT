@@ -205,7 +205,13 @@ async fn the_macro_directs_the_bot() {
     use nosvibebot_bot::Directive;
     let setup = setup();
     let steps = vec![
-        Step::WalkPath { map_id: None, map_name: String::new(), points: vec![PathPoint::cell(15, 15), PathPoint::cell(20, 22)] },
+        Step::WalkPath {
+            map_id: None,
+            map_name: String::new(),
+            points: vec![PathPoint::cell(15, 15), PathPoint::cell(20, 22)],
+            fight_along_way: false,
+            fight_radius: 0,
+        },
         Step::Fight { radius: 6, timeout_seconds: 5, clear_seconds: 0 },
         Step::BotHelp { help: BotHelp { items: true, fight: true, pick_up: true, route: false } },
         Step::Bot { action: BotAction::Route },
@@ -410,7 +416,8 @@ async fn skipped_dialogs_are_answered_or_shown() {
     let (run_id, mut done) = setup.engine.start(&setup.dyn_host, "c", config("m", body), Vec::new(), "test").unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     let npc_req = PacketRule { direction: PacketDirection::Received, header: "npc_req".into() };
-    assert_eq!(*setup.host.blocked.lock().unwrap(), vec![npc_req]);
+    let script_rule = PacketRule { direction: PacketDirection::Received, header: "script".into() };
+    assert_eq!(*setup.host.blocked.lock().unwrap(), vec![npc_req, script_rule]);
     setup.engine.packets(
         "c",
         &[

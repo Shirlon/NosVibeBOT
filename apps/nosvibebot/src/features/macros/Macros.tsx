@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '@nosvibebot/ui'
 import { MacroEditor } from './MacroEditor.tsx'
 import { commands } from '../../bridge/commands.ts'
+import { downloadConfigYaml, parseConfigYamlText, readConfigFile, serializeConfigYaml } from '../configs/configFiles.ts'
 import { useLibrary } from '../configs/library.ts'
 import { characterKey, emptyMacro, flatten, newCharacter, stepText, triggerText } from './model.ts'
 import { useMacros } from './useMacros.ts'
@@ -154,21 +155,68 @@ export function Macros({ characters, path }: Props) {
   )
 }
 
-/** Makes a new macro: for one character, or for two that play it together. */
-function NewMacro({ count, onCreate }: { count: number; onCreate: (name: string, config: MacroConfig) => Promise<void> }) {
+/** Makes a new macro: for one character, or for two that play it together, or imported from YAML. */
+function NewMacro({
+  count,
+  onCreate,
+}: {
+  count: number
+  onCreate: (name: string, config: MacroConfig, description?: string) => Promise<void>
+}) {
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
+  const [importError, setImportError] = useState('')
+  const filePicker = useRef<HTMLInputElement>(null)
 
   const submit = async (party: boolean, e?: FormEvent) => {
     e?.preventDefault()
     if (busy) return
     setBusy(true)
+    setImportError('')
     const label = name.trim() || (party ? `Party macro ${count + 1}` : `My macro ${count + 1}`)
     const config: MacroConfig = party
       ? { api: MACRO_API, trigger: { type: 'manual' }, characters: [newCharacter('Leader'), newCharacter('Partner')] }
       : emptyMacro()
     try {
       await onCreate(label, config)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const importFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return
+    setBusy(true)
+    setImportError('')
+    try {
+      for (const file of files) {
+        const parsed = await readConfigFile(file)
+        if (parsed.body.kind !== 'macro') {
+          throw new Error(`${file.name} is a ${parsed.body.kind} config, not a macro.`)
+        }
+        await onCreate(parsed.name, parsed.body.config, parsed.description)
+      }
+    } catch (err) {
+      setImportError((err as Error).message)
+    } finally {
+      setBusy(false)
+      if (filePicker.current) filePicker.current.value = ''
+    }
+  }
+
+  const pasteYaml = async () => {
+    setBusy(true)
+    setImportError('')
+    try {
+      const text = await navigator.clipboard.readText()
+      if (!text.trim()) throw new Error('Clipboard is empty.')
+      const parsed = await parseConfigYamlText(text, `Imported macro ${count + 1}`)
+      if (parsed.body.kind !== 'macro') {
+        throw new Error(`Clipboard YAML is a ${parsed.body.kind} config, not a macro.`)
+      }
+      await onCreate(parsed.name, parsed.body.config, parsed.description)
+    } catch (err) {
+      setImportError((err as Error).message)
     } finally {
       setBusy(false)
     }
@@ -182,15 +230,21 @@ function NewMacro({ count, onCreate }: { count: number; onCreate: (name: string,
         </span>
         <div>
           <h2>New macro</h2>
-          <p>Name it, then teach the character its routine step by step: when it starts, what it does, and when it is done.</p>
+          <p>Name it, import a .yaml macro, or teach the character its routine step by step.</p>
         </div>
       </div>
+      {importError && (
+        <p className="notice-line" data-tone="bad" role="alert">
+          {importError}
+        </p>
+      )}
+      <input ref={filePicker} type="file" accept=".yaml,.yml" multiple hidden onChange={(e) => void importFiles(e.target.files)} />
       <form className="starter-blank" onSubmit={(e) => void submit(false, e)}>
         <input
           className="field grow"
           value={name}
           maxLength={80}
-          placeholder="Name it, e.g. Buff and mount"
+          placeholder="Name it, e.g. Act 2 Quest Chain"
           aria-label="Name of the new macro"
           onChange={(e) => setName(e.target.value)}
           autoFocus
@@ -208,6 +262,14 @@ function NewMacro({ count, onCreate }: { count: number; onCreate: (name: string,
         >
           <Icon name="users" />
           For two characters
+        </button>
+        <button type="button" className="btn btn-line" disabled={busy} onClick={() => filePicker.current?.click()}>
+          <Icon name="file" />
+          Import .yaml
+        </button>
+        <button type="button" className="btn btn-line" disabled={busy} onClick={() => void pasteYaml()}>
+          <Icon name="copy" />
+          Paste YAML
         </button>
       </form>
     </section>
@@ -235,6 +297,7 @@ function MacroStudio({ config, playable, runs, views, run, cast, onCast }: Studi
   const library = useLibrary()
   const [view, setView] = useState<'builder' | 'logs'>('builder')
   const [menu, setMenu] = useState(false)
+  const [copied, setCopied] = useState(false)
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!menu) return
@@ -252,6 +315,13 @@ function MacroStudio({ config, playable, runs, views, run, cast, onCast }: Studi
     void library
       .create(`${config.name} (copy)`, { kind: 'macro', config: config.config }, { description: config.description })
       .then((copy) => copy && openRoute(['macros', copy.id]))
+  const exportYaml = () => void downloadConfigYaml(config)
+  const copyYaml = () =>
+    void serializeConfigYaml(config).then(async (yaml) => {
+      await navigator.clipboard.writeText(yaml)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    })
 
   const thisRunning = runs.filter((r) => r.run.macroId === config.id && r.run.state === 'running')
   const logCount = playable.flatMap((c) => (views[c.client.id]?.logs ?? []).filter((l) => l.name === config.name)).length
@@ -301,6 +371,14 @@ function MacroStudio({ config, playable, runs, views, run, cast, onCast }: Studi
             </button>
             {menu && (
               <div className="menu-list" role="menu">
+                <button type="button" role="menuitem" onClick={() => (setMenu(false), exportYaml())}>
+                  <Icon name="file" />
+                  Export .yaml
+                </button>
+                <button type="button" role="menuitem" onClick={() => (setMenu(false), copyYaml())}>
+                  <Icon name="copy" />
+                  {copied ? 'Copied YAML!' : 'Copy YAML'}
+                </button>
                 <button type="button" role="menuitem" onClick={() => (setMenu(false), duplicate())}>
                   <Icon name="copy" />
                   Duplicate

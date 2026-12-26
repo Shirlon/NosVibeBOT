@@ -182,6 +182,36 @@ function CheckFields({ check, onChange }: { check: Check; onChange: (check: Chec
     case 'resting':
     case 'dead':
       return <NotSelect not={check.not} yes="yes" no="no" onChange={(not) => onChange({ ...check, not })} />
+    case 'has_quest':
+      return (
+        <>
+          <NotSelect not={check.not} yes="has" no="does not have" onChange={(not) => onChange({ ...check, not })} />
+          <span className="muted">quest #</span>
+          <NumberInput
+            label="Quest ID (0 = any active quest)"
+            value={check.questId}
+            max={100_000}
+            wide
+            onChange={(questId) => onChange({ ...check, questId: Math.round(questId) })}
+          />
+          {check.questId === 0 && <span className="muted small">(0: any)</span>}
+        </>
+      )
+    case 'quest_completed':
+      return (
+        <>
+          <NotSelect not={check.not} yes="is completed" no="is not completed" onChange={(not) => onChange({ ...check, not })} />
+          <span className="muted">quest #</span>
+          <NumberInput
+            label="Quest ID (0 = main quest)"
+            value={check.questId}
+            max={100_000}
+            wide
+            onChange={(questId) => onChange({ ...check, questId: Math.round(questId) })}
+          />
+          {check.questId === 0 && <span className="muted small">(0: main quest)</span>}
+        </>
+      )
     case 'of':
       return <CheckFields check={check.check} onChange={(inner) => onChange({ ...check, check: inner })} />
   }

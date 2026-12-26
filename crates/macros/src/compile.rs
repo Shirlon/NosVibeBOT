@@ -4,7 +4,10 @@ use std::fmt::Write;
 
 use nosvibebot_configs::{
     bot::MonsterKind,
-    macros::{BotAction, CLEAR_SECONDS, CastTarget, Check, Cmp, GameRef, MacroCharacter, PathPoint, SPAWN_SECONDS, Step, character_key},
+    macros::{
+        BotAction, CLEAR_SECONDS, CastTarget, Check, Cmp, GameRef, MacroCharacter, PathPoint, PromptChoice, SPAWN_SECONDS, Step,
+        TimeSpaceMode, character_key,
+    },
 };
 use nosvibebot_game::{BagType, packets::PacketDirection};
 
@@ -22,20 +25,31 @@ pub fn source(character: &MacroCharacter) -> String {
 pub fn to_lua(steps: &[Step]) -> String {
     let mut out = String::from("-- Made from the steps of a macro.\n");
     let mut counter = 0;
-    block(&mut out, steps, 0, &mut counter);
+    block(&mut out, steps, 0, &mut counter, true);
     out
 }
 
-fn block(out: &mut String, steps: &[Step], depth: usize, counter: &mut u32) {
+/// The Luau of a sub-macro run inside another macro (`RunMacro`), without emitting `__step(n)`
+/// so the parent macro's step indicator stays accurate.
+pub fn to_lua_inline(steps: &[Step]) -> String {
+    let mut out = String::from("-- Sub-macro steps.\n");
+    let mut counter = 0;
+    block(&mut out, steps, 0, &mut counter, false);
+    out
+}
+
+fn block(out: &mut String, steps: &[Step], depth: usize, counter: &mut u32, report_step: bool) {
     for step in steps {
         *counter += 1;
         let pad = "  ".repeat(depth);
-        let _ = writeln!(out, "{pad}__step({counter})");
-        statement(out, step, depth, counter);
+        if report_step {
+            let _ = writeln!(out, "{pad}__step({counter})");
+        }
+        statement(out, step, depth, counter, report_step);
     }
 }
 
-fn statement(out: &mut String, step: &Step, depth: usize, counter: &mut u32) {
+fn statement(out: &mut String, step: &Step, depth: usize, counter: &mut u32, report_step: bool) {
     let pad = "  ".repeat(depth);
     let line = |out: &mut String, text: &str| {
         let _ = writeln!(out, "{pad}{text}");
@@ -82,7 +96,7 @@ fn statement(out: &mut String, step: &Step, depth: usize, counter: &mut u32) {
             };
             line(out, &format!("if not map.arrive({options}) then fail({}) end", text(&format!("Never got to {what}"))));
             line(out, "do");
-            block(out, steps, depth + 1, counter);
+            block(out, steps, depth + 1, counter, report_step);
             line(out, "end")
         }
         Step::UseItem { item } => line(
@@ -115,41 +129,54 @@ fn statement(out: &mut String, step: &Step, depth: usize, counter: &mut u32) {
             line(out, &format!("kill_all({{ {options} }})"))
         }
         Step::PickUpItems { radius } => line(out, &format!("pick_up_all({{ radius = {radius} }})")),
-        Step::WalkPath { points, .. } => {
-            // Walked a part at a time: the cells up to a portal, then through the portal.
-            let mut cells: Vec<String> = Vec::new();
-            let flush = |out: &mut String, cells: &mut Vec<String>, to: Option<&PathPoint>| {
-                if cells.is_empty() {
-                    return;
+        Step::WalkPath { points, fight_along_way, fight_radius, .. } => {
+            if *fight_along_way {
+                let fight_opts =
+                    if *fight_radius > 0 { format!("{{ radius = {fight_radius}, clear = 1 }}") } else { "{ clear = 1 }".into() };
+                for point in points {
+                    if point.portal {
+                        line(out, &portal_step(point));
+                    } else {
+                        line(
+                            out,
+                            &format!(
+                                "if not player.walk_to({}, {}) then fail({}) end",
+                                point.x,
+                                point.y,
+                                text(&format!("Cannot walk to {}, {}", point.x, point.y))
+                            ),
+                        );
+                        line(out, &format!("bot.fight({fight_opts})"));
+                    }
                 }
-                let last = to.map_or_else(String::new, |cell| format!(" to {}, {}", cell.x, cell.y));
-                let _ = writeln!(
-                    out,
-                    "{pad}if not player.walk_path({{ {} }}) then fail({}) end",
-                    cells.join(", "),
-                    text(&format!("Cannot walk the path{last}"))
-                );
-                cells.clear();
-            };
-            let mut previous: Option<&PathPoint> = None;
-            for point in points {
-                if point.portal {
-                    flush(out, &mut cells, previous);
-                    line(
+            } else {
+                // Walked a part at a time: the cells up to a portal, then through the portal.
+                let mut cells: Vec<String> = Vec::new();
+                let flush = |out: &mut String, cells: &mut Vec<String>, to: Option<&PathPoint>| {
+                    if cells.is_empty() {
+                        return;
+                    }
+                    let last = to.map_or_else(String::new, |cell| format!(" to {}, {}", cell.x, cell.y));
+                    let _ = writeln!(
                         out,
-                        &format!(
-                            "if not map.use_portal({{ x = {}, y = {} }}) then fail({}) end",
-                            point.x,
-                            point.y,
-                            text(&format!("The portal at {}, {} did not lead anywhere", point.x, point.y))
-                        ),
+                        "{pad}if not player.walk_path({{ {} }}) then fail({}) end",
+                        cells.join(", "),
+                        text(&format!("Cannot walk the path{last}"))
                     );
-                } else {
-                    cells.push(format!("{{ x = {}, y = {} }}", point.x, point.y));
+                    cells.clear();
+                };
+                let mut previous: Option<&PathPoint> = None;
+                for point in points {
+                    if point.portal {
+                        flush(out, &mut cells, previous);
+                        line(out, &portal_step(point));
+                    } else {
+                        cells.push(format!("{{ x = {}, y = {} }}", point.x, point.y));
+                    }
+                    previous = Some(point);
                 }
-                previous = Some(point);
+                flush(out, &mut cells, previous);
             }
-            flush(out, &mut cells, previous);
         }
         Step::GoTo { character } => {
             let key = text(&character_key(character));
@@ -237,10 +264,10 @@ fn statement(out: &mut String, step: &Step, depth: usize, counter: &mut u32) {
         Step::Notify { text: message } => line(out, &format!("notify({})", text(message))),
         Step::If { checks, any, then, otherwise } => {
             line(out, &format!("if {} then", condition(checks, *any)));
-            block(out, then, depth + 1, counter);
+            block(out, then, depth + 1, counter, report_step);
             if !otherwise.is_empty() {
                 line(out, "else");
-                block(out, otherwise, depth + 1, counter);
+                block(out, otherwise, depth + 1, counter, report_step);
             }
             line(out, "end")
         }
@@ -249,14 +276,14 @@ fn statement(out: &mut String, step: &Step, depth: usize, counter: &mut u32) {
                 0 => line(out, "while true do"),
                 n => line(out, &format!("for _ = 1, {n} do")),
             }
-            block(out, steps, depth + 1, counter);
+            block(out, steps, depth + 1, counter, report_step);
             // A loop of steps that take no time must not keep the app busy.
             line(out, "  wait(0.1)");
             line(out, "end")
         }
         Step::While { checks, any, steps } => {
             line(out, &format!("while {} do", condition(checks, *any)));
-            block(out, steps, depth + 1, counter);
+            block(out, steps, depth + 1, counter, report_step);
             line(out, "  wait(0.1)");
             line(out, "end")
         }
@@ -300,17 +327,90 @@ fn statement(out: &mut String, step: &Step, depth: usize, counter: &mut u32) {
             }
             line(out, "if not timespace.leave() then fail(\"Could not leave the time-space\") end")
         }
+        Step::ClearTimeSpace { stone, mode, required_item, required_count, timeout_seconds } => {
+            let mut options = Vec::new();
+            if let Some(stone) = stone {
+                options.push(format!("stone = {{ x = {}, y = {} }}", stone.x, stone.y));
+            }
+            if *mode == TimeSpaceMode::RushToExit {
+                options.push("mode = \"rush_to_exit\"".into());
+            }
+            if let Some(item) = required_item
+                && item.vnum > 0
+            {
+                options.push(format!("required_item = {}", vnum(item)));
+                if *required_count > 0 {
+                    options.push(format!("required_count = {required_count}"));
+                }
+            }
+            if *timeout_seconds > 0 {
+                options.push(format!("timeout = {timeout_seconds}"));
+            }
+            let options = if options.is_empty() { String::new() } else { format!("{{ {} }}", options.join(", ")) };
+            line(out, &format!("if not timespace.clear({options}) then fail(\"Could not clear the time-space\") end"))
+        }
+        Step::NpcRun { npc, command } => line(
+            out,
+            &format!(
+                "if not dialogs.npc_run({}, {}) then fail({}) end",
+                vnum(npc),
+                text(command),
+                text(&format!("Could not run NPC action on {}", label(npc, "the NPC")))
+            ),
+        ),
+        Step::AnswerPrompt { choice, contains, timeout_seconds } => {
+            let mut options = Vec::new();
+            if *choice == PromptChoice::No {
+                options.push("choice = \"no\"".into());
+            }
+            if !contains.is_empty() {
+                options.push(format!("contains = {}", text(contains)));
+            }
+            if *timeout_seconds > 0 {
+                options.push(format!("timeout = {timeout_seconds}"));
+            }
+            let options = if options.is_empty() { String::new() } else { format!("{{ {} }}", options.join(", ")) };
+            line(out, &format!("if not dialogs.answer_prompt({options}) then fail(\"No confirmation prompt came\") end"))
+        }
+        Step::InteractObject { target, radius } => {
+            let mut options = format!("vnum = {}", vnum(target));
+            if *radius > 0 {
+                let _ = write!(options, ", radius = {radius}");
+            }
+            line(out, &format!("dialogs.interact_object({{ {options} }})"))
+        }
+        Step::ClaimQuestReward { quest_id, slot } => {
+            let mut options = Vec::new();
+            if *quest_id > 0 {
+                options.push(format!("quest_id = {quest_id}"));
+            }
+            if *slot > 0 {
+                options.push(format!("slot = {slot}"));
+            }
+            let options = if options.is_empty() { String::new() } else { format!("{{ {} }}", options.join(", ")) };
+            line(out, &format!("quests.claim_reward({options})"))
+        }
+        Step::RunMacro { macro_id, macro_name, retry_times } => {
+            let display = if macro_name.is_empty() { macro_id.as_str() } else { macro_name.as_str() };
+            let call = if *retry_times > 0 {
+                format!("run_macro({}, {retry_times})", text(macro_id))
+            } else {
+                format!("run_macro({})", text(macro_id))
+            };
+            line(out, &format!("if not {call} then fail({}) end", text(&format!("Sub-macro '{display}' could not run"))))
+        }
     }
 }
 
 /// What the table of a member of a party has: the API about one character.
-pub const MEMBER_NAMES: [&str; 26] = [
+pub const MEMBER_NAMES: [&str; 27] = [
     "player",
     "map",
     "skills",
     "inventory",
     "companions",
     "bot",
+    "quests",
     "monsters",
     "nearest_monster",
     "count_monsters",
@@ -371,6 +471,8 @@ fn check(check: &Check) -> String {
         Check::BotRunning { not } => negated(*not, "bot.is_running()"),
         Check::Resting { not } => negated(*not, "player.is_resting()"),
         Check::Dead { not } => negated(*not, "player.is_dead()"),
+        Check::HasQuest { quest_id, not } => negated(*not, &format!("quests.has({quest_id})")),
+        Check::QuestCompleted { quest_id, not } => negated(*not, &format!("quests.completed({quest_id})")),
         Check::Of { character, check: inner } => {
             // The names of the API become those of the other character inside.
             let names = MEMBER_NAMES.join(", ");
@@ -381,6 +483,22 @@ fn check(check: &Check) -> String {
                 self::check(inner)
             )
         }
+    }
+}
+
+fn portal_step(point: &PathPoint) -> String {
+    if point.x == 0
+        && point.y == 0
+        && let Some(dest) = point.to
+    {
+        format!("if not map.use_portal({dest}) then fail({}) end", text(&format!("No portal to map {dest} was found")))
+    } else {
+        format!(
+            "if not map.use_portal({{ x = {}, y = {} }}) then fail({}) end",
+            point.x,
+            point.y,
+            text(&format!("The portal at {}, {} did not lead anywhere", point.x, point.y))
+        )
     }
 }
 
@@ -522,7 +640,13 @@ mod tests {
     #[test]
     fn the_bot_fights_and_paths_are_walked() {
         let steps = vec![
-            Step::WalkPath { map_id: None, map_name: String::new(), points: vec![PathPoint::cell(1, 2), PathPoint::cell(3, 4)] },
+            Step::WalkPath {
+                map_id: None,
+                map_name: String::new(),
+                points: vec![PathPoint::cell(1, 2), PathPoint::cell(3, 4)],
+                fight_along_way: false,
+                fight_radius: 0,
+            },
             Step::Fight { radius: 0, timeout_seconds: 0, clear_seconds: CLEAR_SECONDS },
             Step::Fight { radius: 6, timeout_seconds: 60, clear_seconds: 0 },
             Step::Bot { action: BotAction::Standby },
@@ -630,6 +754,8 @@ mod tests {
             map_id: Some(1),
             map_name: String::new(),
             points: vec![PathPoint::cell(1, 2), portal, PathPoint::cell(3, 4)],
+            fight_along_way: false,
+            fight_radius: 0,
         }];
         let lua = to_lua(&steps);
         assert!(
@@ -637,5 +763,45 @@ mod tests {
             "{lua}"
         );
         assert!(lua.contains("player.walk_path({ { x = 3, y = 4 } })"), "{lua}");
+
+        let by_dest = PathPoint { x: 0, y: 0, portal: true, to: Some(87) };
+        let dyn_lua = to_lua(&[Step::WalkPath {
+            map_id: Some(20),
+            map_name: "Western Krem".into(),
+            points: vec![by_dest],
+            fight_along_way: false,
+            fight_radius: 0,
+        }]);
+        assert!(dyn_lua.contains("if not map.use_portal(87) then fail(\"No portal to map 87 was found\") end"), "{dyn_lua}");
+    }
+
+    #[test]
+    fn act2_quest_helpers_compile_cleanly() {
+        let steps = vec![
+            Step::WalkPath {
+                map_id: Some(85),
+                map_name: "Deep Cave".into(),
+                points: vec![PathPoint::cell(10, 20), PathPoint::cell(30, 40)],
+                fight_along_way: true,
+                fight_radius: 8,
+            },
+            Step::AnswerPrompt { choice: PromptChoice::No, contains: "u_i".into(), timeout_seconds: 10 },
+            Step::ClaimQuestReward { quest_id: 0, slot: 0 },
+            Step::ClaimQuestReward { quest_id: 2045, slot: 1 },
+            Step::RunMacro { macro_id: "ts64_2".into(), macro_name: "TS 64 2/2".into(), retry_times: 3 },
+            Step::While {
+                checks: vec![Check::QuestCompleted { quest_id: 2045, not: true }, Check::HasQuest { quest_id: 2045, not: false }],
+                any: false,
+                steps: vec![Step::Wait { ms: 500, max_ms: None }],
+            },
+        ];
+        let lua = to_lua(&steps);
+        assert!(lua.contains("player.walk_to(10, 20)"), "{lua}");
+        assert!(lua.contains("bot.fight({ radius = 8, clear = 1 })"), "{lua}");
+        assert!(lua.contains("dialogs.answer_prompt({ choice = \"no\", contains = \"u_i\", timeout = 10 })"), "{lua}");
+        assert!(lua.contains("quests.claim_reward()\n"), "{lua}");
+        assert!(lua.contains("quests.claim_reward({ quest_id = 2045, slot = 1 })"), "{lua}");
+        assert!(lua.contains("run_macro(\"ts64_2\", 3)"), "{lua}");
+        assert!(lua.contains("while (not quests.completed(2045)) and (quests.has(2045)) do"), "{lua}");
     }
 }

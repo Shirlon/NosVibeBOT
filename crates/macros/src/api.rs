@@ -33,18 +33,19 @@ use nosvibebot_bot::{
     Directive,
     rules::{Fight, Situation, distance, may_attack, pick_target},
 };
+use nosvibebot_gamefiles::{MAX_LEG, MapGrid, Spot};
 use nosvibebot_link::api;
 
 /// How often waiting functions look at the game again.
-const POLL: Duration = Duration::from_millis(200);
+const POLL: Duration = Duration::from_millis(150);
 /// A walk is ordered again when the character has not moved for this long.
-const WALK_RETRY: Duration = Duration::from_secs(1);
+const WALK_RETRY: Duration = Duration::from_millis(600);
 /// How often in a row the game may find no way before `walk_to` gives up.
 const MAX_WALK_FAILURES: u32 = 5;
-const WALK_TIMEOUT: Duration = Duration::from_secs(60);
+const WALK_TIMEOUT: Duration = Duration::from_secs(120);
 /// A point of a path the character passes through counts as reached this many cells before
 /// it, so that it walks on without stopping.
-const PASS_DISTANCE: f32 = 2.5;
+const PASS_DISTANCE: f32 = 3.5;
 /// How long the game gets to change the map once the character stands on a portal.
 const PORTAL_TIME: Duration = Duration::from_secs(4);
 /// How often the character walks off a portal and back on when it did not take it.
@@ -208,6 +209,65 @@ fn install_flow(lua: &Lua, globals: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
             run.syncs.meet(&name, ctx.character).await;
         }
         Ok(())
+    })?;
+    let depth = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    add(lua, globals, "run_macro", ctx, move |lua, ctx, (macro_id, retries): (String, Option<u32>)| {
+        let depth = depth.clone();
+        async move {
+            const MAX_DEPTH: u32 = 8;
+            let current = depth.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            struct DepthGuard(Arc<std::sync::atomic::AtomicU32>);
+            impl Drop for DepthGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _guard = DepthGuard(depth);
+            if current >= MAX_DEPTH {
+                return Err(runtime(format!("run_macro(): recursion depth exceeded ({MAX_DEPTH})")));
+            }
+            let Some(cfg) = ctx.host.stored_config(&macro_id) else {
+                ctx.log(LogLevel::Warn, format!("Sub-macro '{macro_id}' was not found in the library"));
+                return Ok(false);
+            };
+            let nosvibebot_configs::config::ConfigBody::Macro(sub) = cfg.body else {
+                ctx.log(LogLevel::Warn, format!("Config '{}' is not a macro", cfg.name));
+                return Ok(false);
+            };
+            let Some(first_char) = sub.characters.first() else {
+                return Ok(true);
+            };
+            let code = super::compile::to_lua_inline(first_char.program.steps());
+            if code.contains("quests.") {
+                ctx.ensure_quest_capture();
+            }
+            let max_retries = retries.unwrap_or(0);
+            for attempt in 0..=max_retries {
+                if attempt == 0 {
+                    ctx.log(LogLevel::Info, format!("Running sub-macro '{}'…", cfg.name));
+                } else {
+                    ctx.log(LogLevel::Info, format!("Retrying sub-macro '{}' ({attempt}/{max_retries})…", cfg.name));
+                }
+                match lua.load(&code).set_name(format!("sub-macro:{}", cfg.name)).exec_async().await {
+                    Ok(()) => return Ok(true),
+                    Err(err) => {
+                        if ctx.guard.stopped() || matches!(err.downcast_ref::<Exit>(), Some(Exit::Stop(_))) {
+                            return Err(err);
+                        }
+                        if attempt < max_retries {
+                            ctx.log(
+                                LogLevel::Warn,
+                                format!("Sub-macro '{}' failed (attempt {}/{}): {err} — retrying…", cfg.name, attempt + 1, max_retries + 1),
+                            );
+                            ctx.sleep(Duration::from_millis(1500)).await;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        }
     })?;
     Ok(())
 }
@@ -561,16 +621,124 @@ enum Walked {
     Failed,
 }
 
+/// Picks `goal` if it is walkable on `grid`, otherwise the closest walkable cell within
+/// `max_radius` cells (breaking ties by proximity to `here`). Handles NPCs and quest
+/// objects placed on map edges or unwalkable tiles (e.g. `(14, 0)`).
+fn walkable_goal(grid: &MapGrid, here: Position, goal: Position, max_radius: u16) -> Option<Spot> {
+    if grid.is_walkable(goal.x, goal.y) {
+        return Some((goal.x, goal.y));
+    }
+    let mut best: Option<(u32, u32, Spot)> = None;
+    let r = i32::from(max_radius.max(2));
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let Ok(x) = u16::try_from(i32::from(goal.x) + dx) else { continue };
+            let Ok(y) = u16::try_from(i32::from(goal.y) + dy) else { continue };
+            if !grid.is_walkable(x, y) {
+                continue;
+            }
+            let d_goal = (dx * dx + dy * dy) as u32;
+            let hx = i32::from(x) - i32::from(here.x);
+            let hy = i32::from(y) - i32::from(here.y);
+            let d_here = (hx * hx + hy * hy) as u32;
+            let key = (d_goal, d_here, (x, y));
+            if best.is_none_or(|b| (key.0, key.1) < (b.0, b.1)) {
+                best = Some(key);
+            }
+        }
+    }
+    best.map(|(_, _, spot)| spot)
+}
+
 /// Walks the character to `goal` and waits until it is at most `tolerance` cells from it.
+/// Uses the map's A* walk grid (`MapGrid::way_avoiding`) whenever `goal` is farther than
+/// [`MAX_LEG`] or blocked by walls, since NosTale's built-in client walk only pathfinds over
+/// short straight distances.
 async fn walk_until(ctx: &Ctx, goal: Position, tolerance: f32, timeout: Duration) -> LuaResult<Walked> {
-    let started = Instant::now();
-    let map = ctx.map().await?.id;
+    let deadline = Instant::now() + timeout;
+    let map = ctx.map().await?;
+    let here = ctx.player().await?.position;
+    if distance(here, goal) <= tolerance {
+        return Ok(Walked::Arrived);
+    }
+
+    let grid = ctx.host.grid(&ctx.client_id, map.id).await;
+    ctx.guard.waited();
+
+    if let Some(grid) = grid {
+        let chebyshev = here.x.abs_diff(goal.x).max(here.y.abs_diff(goal.y));
+        let direct_ok = chebyshev <= MAX_LEG && grid.in_sight((here.x, here.y), (goal.x, goal.y));
+        if !direct_ok {
+            let other_portals: Vec<_> = map.portals.iter().map(|p| p.area).filter(|area| !area.contains(goal)).collect();
+            let on_portal = |(x, y): Spot| other_portals.iter().any(|area| area.contains(Position { x, y }));
+
+            for _replan in 0..3 {
+                let (Ok(player), Ok(now_on)) = (ctx.player().await, ctx.map().await) else {
+                    if Instant::now() >= deadline {
+                        return Ok(Walked::Failed);
+                    }
+                    ctx.sleep(POLL).await;
+                    continue;
+                };
+                if now_on.id != map.id {
+                    return Ok(Walked::MapChanged);
+                }
+                let pos = player.position;
+                if distance(pos, goal) <= tolerance {
+                    return Ok(Walked::Arrived);
+                }
+                let search_r = (tolerance.ceil() as u16).max(2);
+                let Some(target_spot) = walkable_goal(&grid, pos, goal, search_r) else {
+                    break;
+                };
+                let Some(legs) = grid.way_avoiding((pos.x, pos.y), target_spot, on_portal) else {
+                    break;
+                };
+                if legs.is_empty() {
+                    break;
+                }
+                let last = legs.len() - 1;
+                let mut stalled = false;
+                for (index, (lx, ly)) in legs.into_iter().enumerate() {
+                    let leg_pos = Position { x: lx, y: ly };
+                    let leg_tol = if index == last { if leg_pos == goal { tolerance } else { tolerance.min(1.0) } } else { PASS_DISTANCE };
+                    match walk_direct(ctx, map.id, leg_pos, leg_tol, deadline).await? {
+                        Walked::Arrived => {}
+                        Walked::MapChanged => return Ok(Walked::MapChanged),
+                        Walked::Failed => {
+                            stalled = true;
+                            break;
+                        }
+                    }
+                }
+                if !stalled {
+                    // Check if we're within tolerance of the original goal (or finish the final step directly).
+                    if ctx.map().await.is_ok_and(|m| m.id != map.id) {
+                        return Ok(Walked::MapChanged);
+                    }
+                    if ctx.player().await.is_ok_and(|p| distance(p.position, goal) <= tolerance) {
+                        return Ok(Walked::Arrived);
+                    }
+                    return walk_direct(ctx, map.id, goal, tolerance, deadline).await;
+                }
+                if Instant::now() >= deadline {
+                    return Ok(Walked::Failed);
+                }
+            }
+        }
+    }
+
+    walk_direct(ctx, map.id, goal, tolerance, deadline).await
+}
+
+/// Walks straight toward `goal` using the game's native click-to-walk until within `tolerance`.
+async fn walk_direct(ctx: &Ctx, map: u32, goal: Position, tolerance: f32, deadline: Instant) -> LuaResult<Walked> {
     let mut ordered: Option<(Instant, Position)> = None;
     let mut failures = 0;
     loop {
         let (Ok(player), Ok(now_on)) = (ctx.player().await, ctx.map().await) else {
             // Between two maps, the game has no character for a moment.
-            if started.elapsed() >= timeout {
+            if Instant::now() >= deadline {
                 return Ok(Walked::Failed);
             }
             ctx.sleep(POLL).await;
@@ -583,7 +751,7 @@ async fn walk_until(ctx: &Ctx, goal: Position, tolerance: f32, timeout: Duration
         if distance(here, goal) <= tolerance {
             return Ok(Walked::Arrived);
         }
-        if started.elapsed() >= timeout {
+        if Instant::now() >= deadline {
             return Ok(Walked::Failed);
         }
         let order = match ordered {
@@ -825,29 +993,53 @@ async fn portal_list(lua: &Lua, ctx: &Ctx) -> LuaResult<Table> {
     lua.create_sequence_from(portals.iter().map(|portal| portal_table(lua, portal)).collect::<LuaResult<Vec<_>>>()?)
 }
 
+/// How long `use_portal`, `npc_run`, and `interact_object` wait for portals or NPCs to
+/// finish streaming from the server right after a map transition (`c_map`).
+const MAP_ENTITY_WAIT: Duration = Duration::from_secs(5);
+
 /// Walks onto a portal and waits until the game has changed the map. The portal is the
 /// one leading to a map id, the one at a cell, or the nearest.
 async fn use_portal(ctx: &Ctx, target: Value) -> LuaResult<bool> {
-    let portals = sorted_portals(ctx).await?;
-    let portal = match &target {
-        Value::Nil => portals.first(),
+    enum PortalQuery {
+        Nearest,
+        Cell(Position),
+        MapId(u32),
+    }
+    let query = match &target {
+        Value::Nil => PortalQuery::Nearest,
         Value::Table(table) => {
             let cell = cell_of(table).ok_or_else(|| runtime("map.use_portal(): this table is not a cell or a portal"))?;
-            portals.iter().min_by(|a, b| distance(a.1.position, cell).total_cmp(&distance(b.1.position, cell)))
+            PortalQuery::Cell(cell)
         }
         value => {
             let map_id = number(value).ok_or_else(|| runtime("map.use_portal() takes a map id, a portal or a cell"))? as u32;
-            portals.iter().find(|(_, portal)| portal.target_map == Some(map_id))
+            PortalQuery::MapId(map_id)
         }
     };
-    // Without a known portal there, the cell itself is walked onto.
-    let goal = match (portal, &target) {
-        (Some((_, portal)), _) => portal.position,
-        (None, Value::Table(table)) => match cell_of(table) {
-            Some(cell) => cell,
-            None => return Ok(false),
-        },
-        (None, _) => return Ok(false),
+    // Right after a map transition (`c_map`), `gp` portals can take a moment to stream from the server.
+    let wait_until = Instant::now() + MAP_ENTITY_WAIT;
+    let (portals, goal) = loop {
+        let portals = sorted_portals(ctx).await?;
+        let found = match query {
+            PortalQuery::Nearest => portals.first().map(|(_, p)| p.position),
+            PortalQuery::Cell(cell) => {
+                portals.iter().min_by(|a, b| distance(a.1.position, cell).total_cmp(&distance(b.1.position, cell))).map(|(_, p)| p.position)
+            }
+            PortalQuery::MapId(map_id) => portals.iter().find(|(_, p)| p.target_map == Some(map_id)).map(|(_, p)| p.position),
+        };
+        if let Some(goal) = found {
+            break (portals, goal);
+        }
+        match query {
+            // Without a known portal at a cell, walk onto the cell itself right away.
+            PortalQuery::Cell(cell) => break (portals, cell),
+            PortalQuery::Nearest | PortalQuery::MapId(_) => {
+                if Instant::now() >= wait_until {
+                    return Ok(false);
+                }
+                ctx.sleep(POLL).await;
+            }
+        }
     };
     // The last portal of a time-space leads nowhere: the server ends the time-space there
     // with its score, which counts as getting through.
@@ -1750,6 +1942,196 @@ async fn start_time_space(ctx: &Ctx, fresh: bool, wait: Option<Duration>) -> Lua
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct ClearTimeSpaceOptions {
+    stone: Option<CellArg>,
+    mode: Option<String>,
+    required_item: Option<u32>,
+    required_count: Option<u32>,
+    timeout: Option<f64>,
+}
+
+fn parse_rsfn(text: &str) -> Option<(i32, i32, i32)> {
+    let mut parts = text.split_whitespace();
+    if parts.next()? != "rsfn" {
+        return None;
+    }
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn parse_rsfp(text: &str) -> Option<(i32, i32)> {
+    let mut parts = text.split_whitespace();
+    if parts.next()? != "rsfp" {
+        return None;
+    }
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Infers which wall `(dx, dy)` of a Time-Space room a portal sits on (`(0,-1)` North, `(0,1)` South, `(-1,0)` West, `(1,0)` East).
+fn portal_wall_dir(pos: Position, width: u16, height: u16) -> (i32, i32) {
+    let top = pos.y;
+    let bottom = height.saturating_sub(1).saturating_sub(pos.y);
+    let left = pos.x;
+    let right = width.saturating_sub(1).saturating_sub(pos.x);
+    let min = top.min(bottom).min(left).min(right);
+    if min == top {
+        (0, -1)
+    } else if min == bottom {
+        (0, 1)
+    } else if min == left {
+        (-1, 0)
+    } else {
+        (1, 0)
+    }
+}
+
+/// Shortest step `(dx, dy)` from `start` toward any unvisited room in `rooms` via BFS.
+fn next_dir_to_unvisited(
+    start: (i32, i32),
+    rooms: &std::collections::HashMap<(i32, i32), i32>,
+    visited: &HashSet<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    use std::collections::VecDeque;
+    let mut queue = VecDeque::new();
+    let mut seen = HashSet::from([start]);
+    for dir in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+        let nb = (start.0 + dir.0, start.1 + dir.1);
+        if rooms.contains_key(&nb) && seen.insert(nb) {
+            queue.push_back((nb, dir));
+        }
+    }
+    while let Some((cur, first_dir)) = queue.pop_front() {
+        if !visited.contains(&cur) {
+            return Some(first_dir);
+        }
+        for dir in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+            let nb = (cur.0 + dir.0, cur.1 + dir.1);
+            if rooms.contains_key(&nb) && seen.insert(nb) {
+                queue.push_back((nb, first_dir));
+            }
+        }
+    }
+    None
+}
+
+async fn pull_levers_in_room(ctx: &Ctx) -> LuaResult<u32> {
+    let map = ctx.map().await?.id;
+    let mut tries: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut pulled = 0;
+    loop {
+        let here = ctx.player().await?.position;
+        let lever = ctx
+            .entities()
+            .await?
+            .into_iter()
+            .filter_map(|entity| match entity {
+                Entity::Item(item) if LEVERS.contains(&item.vnum) => Some(item),
+                _ => None,
+            })
+            .filter(|item| tries.get(&item.id).copied().unwrap_or(0) < LEVER_TRIES)
+            .map(|item| (distance(here, item.position), item))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, lever)) = lever else { break };
+        *tries.entry(lever.id).or_default() += 1;
+        if walk_until(ctx, lever.position, 1.0, WALK_TIMEOUT).await? == Walked::MapChanged {
+            break;
+        }
+        if pull_lever(ctx, lever.id).await? {
+            pulled += 1;
+            tries.insert(lever.id, LEVER_TRIES);
+        }
+        if ctx.map().await?.id != map {
+            break;
+        }
+    }
+    Ok(pulled)
+}
+
+async fn fight_burst(ctx: &Ctx, clear_secs: f64, max_secs: f64) -> LuaResult<bool> {
+    let until = Instant::now() + seconds_of(max_secs);
+    let clear = seconds_of(clear_secs);
+    ctx.direct(|directive| directive.fight = Some(Some(32)))?;
+    let mut clear_since: Option<Instant> = None;
+    loop {
+        ctx.sleep(POLL).await;
+        let settled = ctx.host.bot_settled(&ctx.client_id);
+        clear_since = if settled { clear_since.or_else(|| Some(Instant::now())) } else { None };
+        let done = clear_since.is_some_and(|since| since.elapsed() >= clear);
+        if done || Instant::now() >= until {
+            ctx.direct(|directive| directive.fight = None)?;
+            return Ok(settled);
+        }
+    }
+}
+
+async fn inventory_vnum_count(ctx: &Ctx, vnum: u32) -> LuaResult<u32> {
+    let items = bag_items(ctx, None).await?;
+    Ok(items.into_iter().filter(|(_, item)| item.vnum == vnum).map(|(_, item)| u32::from(item.quantity)).sum())
+}
+
+/// Picks up required Time-Space quest items (plus any drops wanted by the bot's Drops config)
+/// across the whole current room using A* walking + `get 1 <me> <id>`, skipping TS levers.
+async fn loot_ts_room(ctx: &Ctx, req_item: Option<u32>, deadline: Instant) -> LuaResult<u32> {
+    const TS_MAP_OBJECTS: [u16; 4] = [1000, 1045, 1053, 1054];
+    let map = ctx.map().await?.id;
+    let me = ctx.player().await?.id;
+    let drops = ctx.host.bot_config(&ctx.client_id).drops;
+    let mut unreachable = HashSet::new();
+    let mut picked = 0u32;
+
+    // Brief pause so `drop` packets from the last dead monster have arrived.
+    ctx.sleep(Duration::from_millis(350)).await;
+
+    while Instant::now() < deadline {
+        if ctx.map().await.is_ok_and(|m| m.id != map) {
+            break;
+        }
+        let here = ctx.player().await?.position;
+        let entities = ctx.entities().await?;
+
+        // Priority 1: required_item or quest drops anywhere in the room.
+        // Priority 2: drops wanted by the bot's Drops config (within generous room radius).
+        let candidate = entities
+            .iter()
+            .filter_map(|e| match e {
+                Entity::Item(it) if !TS_MAP_OBJECTS.contains(&it.vnum) && !unreachable.contains(&it.id) => Some(it),
+                _ => None,
+            })
+            .filter(|it| {
+                let owner_ok = it.owner_id.is_none_or(|o| o == me) || drops.as_ref().is_some_and(|d| d.others);
+                if !owner_ok {
+                    return false;
+                }
+                let is_required = req_item.is_some_and(|v| u32::from(it.vnum) == v) || it.is_quest_item;
+                if is_required {
+                    return true;
+                }
+                drops
+                    .as_ref()
+                    .is_some_and(|d| d.wants(u32::from(it.vnum)) && distance(here, it.position) <= f32::from(d.radius.max(24)))
+            })
+            .min_by(|a, b| {
+                let a_req = req_item.is_some_and(|v| u32::from(a.vnum) == v) || a.is_quest_item;
+                let b_req = req_item.is_some_and(|v| u32::from(b.vnum) == v) || b.is_quest_item;
+                b_req.cmp(&a_req).then_with(|| distance(here, a.position).total_cmp(&distance(here, b.position)))
+            });
+
+        let Some(item) = candidate else {
+            break;
+        };
+        let (id, vnum, name) = (item.id, item.vnum, item.name.clone());
+        let item_deadline = (Instant::now() + Duration::from_secs(12)).min(deadline);
+        if pick_up(ctx, id, Some(item_deadline)).await? {
+            picked += 1;
+            ctx.log(LogLevel::Info, format!("TS loot: picked up {name} (#{vnum})"));
+        } else {
+            unreachable.insert(id);
+        }
+    }
+    Ok(picked)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct EnterOptions {
     stone: Option<CellArg>,
     start: Option<bool>,
@@ -1765,6 +2147,87 @@ struct LeverOptions {
 
 fn seconds_option(value: Option<f64>, otherwise: Duration) -> Duration {
     value.map_or(otherwise, |seconds| if seconds.is_finite() { seconds_of(seconds) } else { Duration::ZERO })
+}
+
+fn format_npc_run_packet(command: &str, npc_id: u32) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("{id}") { Some(trimmed.replace("{id}", &npc_id.to_string())) } else { Some(format!("{trimmed} 2 {npc_id}")) }
+}
+
+/// Extracts the "Yes" or "No" response packet from a server prompt (`dlgi`, `dlg`, `qna`, `qnamli`, or `rp`).
+/// Returns `Some("")` when "No" declines a prompt that has no explicit cancel packet.
+fn extract_prompt_answer(packet: &str, yes: bool) -> Option<&str> {
+    let words: Vec<&str> = packet.split_whitespace().collect();
+    match words.as_slice() {
+        ["dlgi" | "dlg", yes_cmd, no_cmd, ..] => {
+            if yes {
+                (!yes_cmd.is_empty()).then_some(*yes_cmd)
+            } else if matches!(*no_cmd, "" | "0" | "-1" | "none") {
+                Some("")
+            } else {
+                Some(*no_cmd)
+            }
+        }
+        ["dlgi" | "dlg", yes_cmd] => {
+            if yes {
+                (!yes_cmd.is_empty()).then_some(*yes_cmd)
+            } else {
+                Some("")
+            }
+        }
+        ["rp", _map, _x, _y, yes_cmd, ..] if !yes_cmd.is_empty() => Some(if yes { *yes_cmd } else { "" }),
+        ["qna", yes_cmd, ..] if !yes_cmd.is_empty() => Some(if yes { *yes_cmd } else { "" }),
+        ["qnamli" | "qnaml", _idx, yes_cmd, ..] if !yes_cmd.is_empty() => Some(if yes { *yes_cmd } else { "" }),
+        _ => None,
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct AnswerPromptOptions {
+    #[serde(default)]
+    choice: Option<String>,
+    #[serde(default)]
+    contains: Option<String>,
+    #[serde(default)]
+    timeout: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+struct InteractObjectOptions {
+    vnum: u32,
+    #[serde(default)]
+    radius: Option<f64>,
+}
+
+async fn interact_progress(ctx: &Ctx, label: &str, trigger_packets: &[String]) -> LuaResult<bool> {
+    ctx.sleep(LEVER_SETTLE).await;
+    let me = ctx.player().await?.id;
+    let mut listener = ctx.packets.listen(ctx.host.clone());
+    for pkt in trigger_packets {
+        if !send(ctx, pkt).await? {
+            ctx.log(LogLevel::Warn, format!("{label}: could not send '{pkt}'"));
+            return Ok(false);
+        }
+    }
+    let Some(delay) = next_received(ctx, &mut listener, "delay", Instant::now() + LEVER_ANSWER).await? else {
+        // Some quest objects finish immediately without a `delay` progress bar.
+        return Ok(true);
+    };
+    let Some(ProgressBar { ms, kind, command }) = progress_bar(&delay) else {
+        return Ok(false);
+    };
+    let wait = Duration::from_millis(u64::from(ms)) + LEVER_GRACE;
+    match bar_end(ctx, &mut listener, &command, Instant::now() + wait).await? {
+        BarEnd::Done => Ok(true),
+        BarEnd::Cancelled(_) => Ok(false),
+        BarEnd::TimedOut(_) => {
+            let full = format!("guri 5 1 {me} 100 {kind}");
+            Ok(send(ctx, &full).await? && send(ctx, &command).await?)
+        }
+    }
 }
 
 fn install_dialogs(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
@@ -1790,6 +2253,135 @@ fn install_dialogs(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
         Ok(())
     })?;
     add_sync(lua, &dialogs, "is_skipping", ctx, |_, ctx, ()| Ok(ctx.dialogs.lock().unwrap().is_some()))?;
+    add(lua, &dialogs, "npc_run", ctx, |_, ctx, (npc_vnum, command): (u32, String)| async move {
+        ctx.require(Permission::Packets)?;
+        let wait_until = Instant::now() + MAP_ENTITY_WAIT;
+        let found = loop {
+            let here = ctx.player().await?.position;
+            let best = ctx
+                .entities()
+                .await?
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entity::Npc(n) if u32::from(n.vnum) == npc_vnum => Some((distance(here, n.position), n)),
+                    _ => None,
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, n)| n);
+            if best.is_some() || Instant::now() >= wait_until {
+                break best;
+            }
+            ctx.sleep(POLL).await;
+        };
+        let Some(npc) = found else {
+            ctx.log(LogLevel::Warn, format!("dialogs.npc_run(): no NPC with vnum {npc_vnum} on this map"));
+            return Ok(false);
+        };
+        let here = ctx.player().await?.position;
+        if distance(here, npc.position) > 3.0 && walk_until(&ctx, npc.position, 2.0, WALK_TIMEOUT).await? == Walked::MapChanged {
+            return Ok(false);
+        }
+        let Some(packet) = format_npc_run_packet(&command, npc.id) else {
+            return Ok(false);
+        };
+        let _ = send(&ctx, &format!("ncif 2 {}", npc.id)).await?;
+        ctx.sleep(Duration::from_millis(120)).await;
+        let ok = send(&ctx, &packet).await?;
+        if ok {
+            ctx.log(LogLevel::Info, format!("Sent NPC action '{packet}' to {} (#{npc_vnum})", npc.name));
+        }
+        Ok(ok)
+    })?;
+    add(lua, &dialogs, "answer_prompt", ctx, |lua, ctx, options: Option<Table>| async move {
+        ctx.require(Permission::Packets)?;
+        let opts: AnswerPromptOptions = match options {
+            Some(table) => lua.from_value(Value::Table(table)).map_err(|e| runtime(format!("dialogs.answer_prompt(): {e}")))?,
+            None => AnswerPromptOptions::default(),
+        };
+        let timeout = seconds_option(opts.timeout, Duration::from_secs(15));
+        let yes = !opts.choice.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("no"));
+        let contains = opts.contains.unwrap_or_default();
+        let until = Instant::now() + timeout;
+        let mut listener = ctx.packets.listen(ctx.host.clone());
+        loop {
+            let next = tokio::time::timeout(until.saturating_duration_since(Instant::now()), listener.recv()).await;
+            ctx.guard.waited();
+            let packet = match next {
+                Err(_) => return Ok(false),
+                Ok(Ok(pkt)) if pkt.direction == PacketDirection::Received && !pkt.injected => pkt,
+                Ok(Ok(_) | Err(RecvError::Lagged(_))) => continue,
+                Ok(Err(RecvError::Closed)) => return Err(runtime("the client is gone")),
+            };
+            let Some(answer) = extract_prompt_answer(&packet.text, yes) else {
+                continue;
+            };
+            if !contains.is_empty() && !packet.text.contains(&contains) {
+                continue;
+            }
+            if answer.is_empty() {
+                ctx.log(LogLevel::Info, "Declined prompt (No)".into());
+                return Ok(true);
+            }
+            let ok = send(&ctx, answer).await?;
+            if ok {
+                let label = if yes { "Yes" } else { "No" };
+                ctx.log(LogLevel::Info, format!("Answered prompt ({label}) with '{answer}'"));
+            }
+            return Ok(ok);
+        }
+    })?;
+    add(lua, &dialogs, "interact_object", ctx, |lua, ctx, options: Table| async move {
+        ctx.require(Permission::Packets)?;
+        let opts: InteractObjectOptions =
+            lua.from_value(Value::Table(options)).map_err(|e| runtime(format!("dialogs.interact_object(): {e}")))?;
+        let map = ctx.map().await?.id;
+        let mut tries: std::collections::HashMap<(u8, u32), u32> = std::collections::HashMap::new();
+        let mut interacted = 0u32;
+        let spawn_deadline = Instant::now() + MAP_ENTITY_WAIT;
+        loop {
+            let here = ctx.player().await?.position;
+            let best = ctx
+                .entities()
+                .await?
+                .into_iter()
+                .filter_map(|entity| match entity {
+                    Entity::Item(item) if u32::from(item.vnum) == opts.vnum => Some((0u8, item.id, item.position, item.name)),
+                    Entity::Npc(npc) if u32::from(npc.vnum) == opts.vnum => Some((1u8, npc.id, npc.position, npc.name)),
+                    _ => None,
+                })
+                .filter(|(kind, id, _, _)| tries.get(&(*kind, *id)).copied().unwrap_or(0) < LEVER_TRIES)
+                .map(|(kind, id, pos, name)| (distance(here, pos), kind, id, pos, name))
+                .filter(|(far, _, _, _, _)| opts.radius.is_none_or(|r| r <= 0.0 || f64::from(*far) <= r))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            let Some((_, kind, id, pos, name)) = best else {
+                // Right after entering a map, NPCs and quest objects can take a moment to stream in.
+                if interacted == 0 && Instant::now() < spawn_deadline {
+                    ctx.sleep(POLL).await;
+                    continue;
+                }
+                if interacted == 0 {
+                    ctx.log(LogLevel::Warn, format!("dialogs.interact_object(): no NPC/item with vnum {} found on map {map}", opts.vnum));
+                }
+                break;
+            };
+            *tries.entry((kind, id)).or_default() += 1;
+            ctx.log(LogLevel::Info, format!("Interacting with {name} (#{}, id={id}) at {}, {}", opts.vnum, pos.x, pos.y));
+            if walk_until(&ctx, pos, if kind == 0 { 1.0 } else { 2.0 }, WALK_TIMEOUT).await? == Walked::MapChanged {
+                break;
+            }
+            let me = ctx.player().await?.id;
+            let packets =
+                if kind == 0 { vec![format!("get 1 {me} {id}")] } else { vec![format!("ncif 2 {id}"), format!("npc_req 2 {id}")] };
+            if interact_progress(&ctx, &format!("Object #{id}"), &packets).await? {
+                interacted += 1;
+                tries.insert((kind, id), LEVER_TRIES);
+            }
+            if ctx.map().await?.id != map {
+                break;
+            }
+        }
+        Ok(interacted)
+    })?;
     api.set("dialogs", dialogs)
 }
 
@@ -1903,10 +2495,327 @@ fn install_timespace(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
         let from = ctx.map().await?.id;
         Ok(send(&ctx, "escape").await? && map_change(&ctx, from, seconds_option(timeout, TIME_SPACE_MOVE)).await?)
     })?;
+    add(lua, &timespace, "clear", ctx, |lua, ctx, options: Option<Table>| async move {
+        ctx.require(Permission::Packets)?;
+        let opts: ClearTimeSpaceOptions = match options {
+            Some(table) => lua.from_value(Value::Table(table)).map_err(|e| runtime(format!("timespace.clear(): {e}")))?,
+            None => ClearTimeSpaceOptions::default(),
+        };
+        let rush = opts.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("rush_to_exit"));
+        let req_item = opts.required_item.filter(|&v| v > 0);
+        let req_count = opts.required_count.unwrap_or(1).max(1);
+        let deadline = Instant::now() + seconds_option(opts.timeout, Duration::from_secs(900));
+
+        ctx.score.lock().unwrap().take();
+        let mut listener = ctx.packets.listen(ctx.host.clone());
+        let mut rooms: std::collections::HashMap<(i32, i32), i32> = std::collections::HashMap::new();
+        let mut current_room: Option<(i32, i32)> = None;
+        let mut got_score = false;
+
+        let drain = |listener: &mut super::PacketListener,
+                     rooms: &mut std::collections::HashMap<(i32, i32), i32>,
+                     current_room: &mut Option<(i32, i32)>,
+                     got_score: &mut bool| {
+            while let Some(pkt) = listener.try_recv() {
+                if pkt.direction != PacketDirection::Received {
+                    continue;
+                }
+                if let Some((gx, gy, status)) = parse_rsfn(&pkt.text) {
+                    rooms.insert((gx, gy), status);
+                } else if let Some((gx, gy)) = parse_rsfp(&pkt.text) {
+                    if gy >= 0 {
+                        *current_room = Some((gx, gy));
+                    }
+                } else if pkt.text.split(' ').next() == Some("score") {
+                    *got_score = true;
+                }
+            }
+        };
+
+        // Step 1: Enter the Time-Space from its stone if provided.
+        if let Some(stone_arg) = opts.stone {
+            let stone = Position { x: coordinate(stone_arg.x)?, y: coordinate(stone_arg.y)? };
+            if walk_until(&ctx, stone, 0.0, WALK_TIMEOUT).await? != Walked::Arrived {
+                return Ok(false);
+            }
+            let rbr_until = Instant::now() + TIME_SPACE_WINDOW;
+            let mut rbr_seen = false;
+            let ask_at = Instant::now() + TIME_SPACE_ASK_AGAIN;
+            let mut asked = false;
+            while Instant::now() < rbr_until {
+                while let Some(pkt) = listener.try_recv() {
+                    if pkt.direction == PacketDirection::Received && pkt.text.split(' ').next() == Some("rbr") {
+                        rbr_seen = true;
+                    }
+                }
+                if rbr_seen {
+                    break;
+                }
+                if !asked && Instant::now() >= ask_at {
+                    asked = true;
+                    let _ = send(&ctx, "wreq").await?;
+                }
+                ctx.sleep(POLL).await;
+            }
+            if !rbr_seen {
+                return Ok(false);
+            }
+            let world_map = ctx.map().await?.id;
+            start_time_space(&ctx, true, None).await?;
+            if !send(&ctx, "wreq 1").await? || !map_change(&ctx, world_map, TIME_SPACE_MOVE).await? {
+                return Ok(false);
+            }
+            ctx.sleep(Duration::from_millis(600)).await;
+            drain(&mut listener, &mut rooms, &mut current_room, &mut got_score);
+            ctx.log(LogLevel::Info, format!("Entered Time-Space ({} rooms mapped, start={current_room:?})", rooms.len()));
+        }
+
+        let mut visited: HashSet<(i32, i32)> = HashSet::new();
+        let mut last_dir: Option<(i32, i32)> = None;
+
+        // Step 2: Explore & clear rooms until `score` arrives.
+        while Instant::now() < deadline && !got_score && ctx.score.lock().unwrap().is_none() {
+            drain(&mut listener, &mut rooms, &mut current_room, &mut got_score);
+            if got_score || ctx.score.lock().unwrap().is_some() {
+                break;
+            }
+            if ctx.player().await.is_ok_and(|p| p.hp.percent == 0) {
+                ctx.log(LogLevel::Warn, "Died inside Time-Space — aborting".into());
+                return Ok(false);
+            }
+            // Wait briefly for room monsters/portals to appear.
+            let spawn_end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < spawn_end {
+                drain(&mut listener, &mut rooms, &mut current_room, &mut got_score);
+                if got_score {
+                    break;
+                }
+                let has_mob = ctx.entities().await?.iter().any(|e| matches!(e, Entity::Monster(_)));
+                let has_portal = ctx.map().await.is_ok_and(|m| !m.portals.is_empty());
+                if has_mob && has_portal {
+                    break;
+                }
+                ctx.sleep(POLL).await;
+            }
+            if got_score {
+                break;
+            }
+            if let Some(room) = current_room {
+                visited.insert(room);
+            }
+
+            // Pull any levers in the current room.
+            let _ = pull_levers_in_room(&ctx).await?;
+            drain(&mut listener, &mut rooms, &mut current_room, &mut got_score);
+            if got_score {
+                break;
+            }
+
+            // Fight until portals unlock (and in ClearAll mode, until all room monsters are cleared).
+            loop {
+                drain(&mut listener, &mut rooms, &mut current_room, &mut got_score);
+                if got_score || ctx.score.lock().unwrap().is_some() || Instant::now() >= deadline {
+                    break;
+                }
+                if ctx.player().await.is_ok_and(|p| p.hp.percent == 0) {
+                    return Ok(false);
+                }
+                let map = ctx.map().await?;
+                let locked = map.portals.iter().any(|p| p.portal_type == 1);
+                let has_enemies = !enemies(&ctx, Some(40.0)).await?.is_empty();
+                let need_item = match req_item {
+                    Some(vnum) => inventory_vnum_count(&ctx, vnum).await? < req_count,
+                    None => false,
+                };
+                let should_fight = locked || (has_enemies && (!rush || need_item));
+                if !should_fight {
+                    break;
+                }
+                if has_enemies {
+                    let _ = fight_burst(&ctx, 1.5, 18.0).await?;
+                    let _ = pull_levers_in_room(&ctx).await?;
+                } else {
+                    // Survive/timer room or delayed wave: wait briefly for portals to unlock or mobs to spawn.
+                    ctx.sleep(Duration::from_millis(600)).await;
+                }
+            }
+            if got_score || ctx.score.lock().unwrap().is_some() {
+                break;
+            }
+
+            // Pick up any required quest drops (e.g. Sticky Clay) and configured drops in this room
+            // before walking into the next portal.
+            let _ = loot_ts_room(&ctx, req_item, deadline).await?;
+            drain(&mut listener, &mut rooms, &mut current_room, &mut got_score);
+            if got_score || ctx.score.lock().unwrap().is_some() {
+                break;
+            }
+
+            // Pick the next open portal using `rsfn`/`rsfp` room graph + wall direction.
+            let map = ctx.map().await?;
+            let open_portals: Vec<Portal> = map.portals.iter().filter(|p| p.portal_type != 1).cloned().collect();
+            if open_portals.is_empty() {
+                ctx.sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            let item_ok = match req_item {
+                Some(vnum) => inventory_vnum_count(&ctx, vnum).await? >= req_count,
+                None => true,
+            };
+
+            let chosen = if let Some(room) = current_room {
+                type GridStep = (i32, i32);
+                let annotated: Vec<(Portal, GridStep, GridStep)> = open_portals
+                    .iter()
+                    .map(|p| {
+                        let dir = portal_wall_dir(p.position, map.width, map.height);
+                        (p.clone(), dir, (room.0 + dir.0, room.1 + dir.1))
+                    })
+                    .collect();
+
+                // 1. Direct neighbor that exists in `rsfn` and hasn't been visited yet.
+                annotated
+                    .iter()
+                    .find(|(_, _, nb)| rooms.contains_key(nb) && !visited.contains(nb))
+                    // 2. Exit portal (outside `rsfn` grid or exit portal_type) once required item is collected.
+                    .or_else(|| {
+                        item_ok.then(|| annotated.iter().find(|(p, _, nb)| !rooms.contains_key(nb) || matches!(p.portal_type, 3 | 4)))?
+                    })
+                    // 3. BFS backtrack toward any remaining unvisited room.
+                    .or_else(|| {
+                        let dir = next_dir_to_unvisited(room, &rooms, &visited)?;
+                        annotated.iter().find(|(_, d, _)| *d == dir)
+                    })
+                    // 4. Fallback: exit portal or any non-backtracking portal.
+                    .or_else(|| annotated.iter().find(|(_, _, nb)| !rooms.contains_key(nb)))
+                    .or_else(|| {
+                        let rev = last_dir.map(|(dx, dy)| (-dx, -dy));
+                        annotated.iter().find(|(_, d, _)| Some(*d) != rev)
+                    })
+                    .or_else(|| annotated.first())
+                    .map(|(p, d, _)| (p.clone(), *d))
+            } else {
+                open_portals.first().map(|p| (p.clone(), portal_wall_dir(p.position, map.width, map.height)))
+            };
+
+            let Some((portal, dir)) = chosen else {
+                ctx.sleep(Duration::from_millis(500)).await;
+                continue;
+            };
+            last_dir = Some(dir);
+            ctx.log(
+                LogLevel::Info,
+                format!("TS room {current_room:?}: taking portal at ({}, {}) dir={dir:?}", portal.position.x, portal.position.y),
+            );
+            let cell = lua.create_table()?;
+            cell.set("x", portal.position.x)?;
+            cell.set("y", portal.position.y)?;
+            let moved = use_portal(&ctx, Value::Table(cell)).await?;
+            drain(&mut listener, &mut rooms, &mut current_room, &mut got_score);
+            if got_score || ctx.score.lock().unwrap().is_some() {
+                break;
+            }
+            if !moved {
+                ctx.sleep(Duration::from_millis(500)).await;
+            } else {
+                ctx.sleep(Duration::from_millis(400)).await;
+            }
+        }
+
+        // Step 3: Claim reward (`rsel`) and leave (`escape`).
+        if !got_score && ctx.score.lock().unwrap().take().is_none() {
+            if next_received(&ctx, &mut listener, "score", Instant::now() + Duration::from_secs(5)).await?.is_none() {
+                ctx.log(LogLevel::Warn, "Time-Space ended without a score packet".into());
+                return Ok(false);
+            }
+        } else {
+            ctx.score.lock().unwrap().take();
+        }
+        let _ = send(&ctx, "rsel").await?;
+        ctx.sleep(Duration::from_secs(2)).await;
+        let from = ctx.map().await?.id;
+        Ok(send(&ctx, "escape").await? && map_change(&ctx, from, TIME_SPACE_MOVE).await?)
+    })?;
     api.set("timespace", timespace)
 }
 
 // ---- all of it, and other characters -------------------------------------------------------------
+
+#[derive(Default, Deserialize)]
+struct ClaimQuestRewardOptions {
+    #[serde(default)]
+    quest_id: u32,
+    #[serde(default)]
+    slot: u8,
+}
+
+fn install_quests(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
+    let quests = lua.create_table()?;
+    add_sync(lua, &quests, "has", ctx, |_, ctx, quest_id: Option<u32>| {
+        ctx.ensure_quest_capture();
+        Ok(ctx.packets.quests.lock().unwrap().has(quest_id.unwrap_or(0)))
+    })?;
+    add_sync(lua, &quests, "completed", ctx, |_, ctx, quest_id: Option<u32>| {
+        ctx.ensure_quest_capture();
+        Ok(ctx.packets.quests.lock().unwrap().is_completed(quest_id.unwrap_or(0)))
+    })?;
+    add(lua, &quests, "claim_reward", ctx, |lua, ctx, options: Option<Table>| async move {
+        ctx.require(Permission::Packets)?;
+        ctx.ensure_quest_capture();
+        let opts: ClaimQuestRewardOptions = match options {
+            Some(table) => lua.from_value(Value::Table(table)).map_err(|e| runtime(format!("quests.claim_reward(): {e}")))?,
+            None => ClaimQuestRewardOptions::default(),
+        };
+        let slots: Vec<u32> = if opts.slot > 0 {
+            vec![u32::from(opts.slot)]
+        } else {
+            let tracked = ctx.packets.quests.lock().unwrap().claimable_slots(opts.quest_id);
+            if !tracked.is_empty() {
+                tracked.into_iter().map(|(slot, _)| slot).collect()
+            } else {
+                // Default to main quest slot 1 when no `qstlist` was observed yet (`qt 4 1` only claims a completed quest).
+                vec![1]
+            }
+        };
+        let mut listener = ctx.packets.listen(ctx.host.clone());
+        let mut claimed_any = false;
+        for (idx, slot) in slots.iter().copied().enumerate() {
+            if idx > 0 {
+                ctx.sleep(Duration::from_millis(350)).await;
+            }
+            let pkt = format!("qt 4 {slot}");
+            if !send(&ctx, &pkt).await? {
+                ctx.log(LogLevel::Warn, format!("quests.claim_reward(): could not send '{pkt}'"));
+                continue;
+            }
+            claimed_any = true;
+            ctx.log(LogLevel::Info, format!("Claiming quest reward in slot {slot} ('{pkt}')"));
+            // Wait briefly for the server's reward confirmation (`qr` / `qsti` / `qstlist`) so the next quest starts before continuing.
+            let until = Instant::now() + Duration::from_millis(1200);
+            loop {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let next = tokio::time::timeout(remaining, listener.recv()).await;
+                ctx.guard.waited();
+                match next {
+                    Err(_) => break,
+                    Ok(Ok(packet)) if packet.direction == PacketDirection::Received && !packet.injected => {
+                        let header = packet.text.split_whitespace().next().unwrap_or("");
+                        if matches!(header, "qr" | "qsti" | "qstlist") {
+                            break;
+                        }
+                    }
+                    Ok(Ok(_) | Err(RecvError::Lagged(_))) => continue,
+                    Ok(Err(RecvError::Closed)) => return Err(runtime("the client is gone")),
+                }
+            }
+        }
+        Ok(claimed_any)
+    })?;
+    api.set("quests", quests)
+}
 
 /// What is about one client: the character, its map, bags, skills, companions and bot,
 /// and looking around; with `own`, its packets, login and friends too. Without, it is what
@@ -1919,6 +2828,7 @@ fn game_api(lua: &Lua, ctx: &Arc<Ctx>, own: bool) -> LuaResult<Table> {
     install_inventory(lua, &api, ctx)?;
     install_companions(lua, &api, ctx)?;
     install_bot(lua, &api, ctx)?;
+    install_quests(lua, &api, ctx)?;
     install_queries(lua, &api, ctx)?;
     if own {
         install_packets(lua, &api, ctx)?;
@@ -2030,4 +2940,29 @@ fn install_party(lua: &Lua, globals: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
         Ok(Value::Table(game_api(lua, &other, false)?))
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod quest_helper_tests {
+    use super::*;
+
+    #[test]
+    fn formats_npc_run_packets_with_live_entity_id() {
+        assert_eq!(format_npc_run_packet("n_run 14 0", 10890), Some("n_run 14 0 2 10890".into()));
+        assert_eq!(format_npc_run_packet("shopping 0 0 2 {id}", 10890), Some("shopping 0 0 2 10890".into()));
+        assert_eq!(format_npc_run_packet("   ", 10890), None);
+    }
+
+    #[test]
+    fn extracts_yes_and_no_responses_from_prompts() {
+        assert_eq!(extract_prompt_answer("dlgi #n_run^10^0 #n_run^10^1 100 0", true), Some("#n_run^10^0"));
+        assert_eq!(extract_prompt_answer("dlgi #n_run^10^0 #n_run^10^1 100 0", false), Some("#n_run^10^1"));
+        assert_eq!(extract_prompt_answer("dlgi #u_i^1^7^2^0^1 0 100 0", false), Some(""));
+        assert_eq!(extract_prompt_answer("rp 86 10 20 #u_i^1^7^2^0^1", true), Some("#u_i^1^7^2^0^1"));
+        assert_eq!(extract_prompt_answer("rp 86 10 20 #u_i^1^7^2^0^1", false), Some(""));
+        assert_eq!(extract_prompt_answer("qna #guri^720^1^55 Do you accept?", true), Some("#guri^720^1^55"));
+        assert_eq!(extract_prompt_answer("qna #guri^720^1^55 Do you accept?", false), Some(""));
+        assert_eq!(extract_prompt_answer("qnamli 8 #guri^503 2390 0 0 0", true), Some("#guri^503"));
+        assert_eq!(extract_prompt_answer("say 1 2 0 hello", true), None);
+    }
 }
