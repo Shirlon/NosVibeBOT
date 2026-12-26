@@ -29,9 +29,9 @@ use crate::{
 };
 
 /// Where the releases of NosVibeBOT are.
-const REPOSITORY: &str = "https://github.com/NosVibeCommunity/NosVibeBOT";
+const REPOSITORY: &str = "https://github.com/Shirlon/NosVibeBOT";
 /// The files of the newest stable release: GitHub's `latest` is never a pre-release.
-const LATEST_STABLE: &str = "https://github.com/NosVibeCommunity/NosVibeBOT/releases/latest/download";
+const LATEST_STABLE: &str = "https://github.com/Shirlon/NosVibeBOT/releases/latest/download";
 /// How often a newer version is looked for, after the first time at the start.
 const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
 /// A folder of releases made with `vpk pack`, to update from in place of GitHub: for trying
