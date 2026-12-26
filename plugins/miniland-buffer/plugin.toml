@@ -1,0 +1,5 @@
+name = "Miniland Buffer"
+description = "Automatically casts selected SP support skills in order when a chosen character enters Miniland."
+authors = ["@Shiryuu"]
+category = "utility"
+default_enabled = true
