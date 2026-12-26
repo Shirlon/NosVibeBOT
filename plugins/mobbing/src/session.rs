@@ -128,6 +128,7 @@ impl Session {
         if let Some(since) = self.since.take() {
             self.elapsed += since.elapsed();
             self.stats.pause();
+            self.renewal.clear_retries();
         }
     }
 
@@ -145,6 +146,7 @@ impl Session {
         self.error = None;
         self.started = false;
         self.stats.reset();
+        self.renewal.reset_counts();
         if running {
             self.start(game);
         }
@@ -208,14 +210,14 @@ impl Session {
         }
         let recording = self.running();
         let mut renew = Vec::new();
-        for packet in batch.packets.iter().filter(|packet| !packet.injected) {
-            if let Some(item) = self.stats.take(packet, character, &self.owners, recording) {
+        for packet in &batch.packets {
+            if let Some(item) = self.stats.take(packet, character, &self.owners, recording && !packet.injected) {
                 self.renewal.used(item);
             }
-            if packet.direction != PacketDirection::Received {
+            if packet.injected || packet.direction != PacketDirection::Received {
                 continue;
             }
-            if packet.text.starts_with("bf ") && !self.renewal.enabled.is_empty() {
+            if (packet.text.starts_with("bf ") || packet.text.starts_with("vb ")) && !self.renewal.enabled.is_empty() {
                 renew.extend(self.renewal.take(&packet.text, character));
             }
             self.observe_party(&packet.text, character);

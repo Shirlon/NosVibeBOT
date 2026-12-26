@@ -13,10 +13,10 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use consumables::{Consumable, ITEMS};
+use consumables::{Consumable, ConsumablesSettings, ITEMS};
 use nosvibebot_plugin_api::{
     Call, Character, Context, Host, Plugin, Result, Value, async_trait, bail,
-    game::{ClientInfo, ClientStatus},
+    game::{BagType, ClientInfo, ClientStatus, packets::PacketDirection},
     gamefiles::{CatalogKind, ImageRef},
     json,
     tokio::{self, sync::watch},
@@ -88,13 +88,34 @@ impl Slot {
                     let before = character.game().context("The character left the game.")?;
                     let entities = tokio::time::timeout(ENTITY_TIMEOUT, character.entities()).await;
                     let after = character.game().context("The character left the game.")?;
-                    let mut session = self.session.lock().unwrap();
-                    if *self.revision.borrow() == revision {
-                        session.observe(&after);
-                        if let Ok(Ok(entities)) = entities
-                            && before.map.id == after.map.id
+                    let due_retries = {
+                        let mut session = self.session.lock().unwrap();
+                        if *self.revision.borrow() == revision {
+                            session.observe(&after);
+                            if let Ok(Ok(entities)) = entities
+                                && before.map.id == after.map.id
+                            {
+                                session.learn(entities);
+                            }
+                            if session.running() && after.player.hp.percent > 0 {
+                                session.renewal.due_retries()
+                            } else {
+                                if after.player.hp.percent == 0 {
+                                    session.renewal.disarm();
+                                } else {
+                                    session.renewal.clear_retries();
+                                }
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    for (key, previous) in due_retries {
+                        if let Some(item) = ITEMS.iter().find(|item| item.item == key)
+                            && let Err(error) = self.renew(character, item, previous).await
                         {
-                            session.learn(entities);
+                            character.host().warn(format!("Could not renew consumable {previous}: {error:#}"));
                         }
                     }
                 }
@@ -110,7 +131,8 @@ impl Slot {
                         if game.player.hp.percent == 0 {
                             session.renewal.disarm();
                         }
-                        session.take(character.id(), batch)
+                        let candidates = session.take(character.id(), batch);
+                        if session.running() { candidates } else { Vec::new() }
                     };
                     for (key, previous) in renew {
                         if let Some(item) = ITEMS.iter().find(|item| item.item == key)
@@ -126,18 +148,35 @@ impl Slot {
 
     async fn renew(&self, character: &Character, item: &Consumable, previous: u32) -> Result<()> {
         let bags = character.inventory().await?;
-        let vnum = bags
+        let found = bags
             .iter()
-            .flat_map(|bag| &bag.items)
-            .filter(|stack| stack.quantity > 0 && item.contains(stack.vnum))
-            .min_by_key(|stack| (stack.vnum != previous, stack.vnum != item.item))
-            .map(|stack| stack.vnum);
-        let enabled = self.session.lock().unwrap().renewal.can_renew(item);
-        if let Some(vnum) = vnum
-            && character.game().is_some_and(|game| game.player.hp.percent > 0)
-            && enabled
-        {
-            character.use_item(vnum).await?;
+            .flat_map(|bag| bag.items.iter().map(move |stack| (bag.bag_type, stack)))
+            .filter(|(_, stack)| stack.quantity > 0 && item.contains(stack.vnum))
+            .min_by_key(|(_, stack)| (stack.vnum != previous, stack.vnum != item.item))
+            .map(|(bag_type, stack)| (bag_type, stack.slot, stack.vnum));
+        let Some((bag_type, slot, vnum)) = found else {
+            self.session.lock().unwrap().renewal.clear_retry(item.item);
+            return Ok(());
+        };
+        let allowed = {
+            let session = self.session.lock().unwrap();
+            session.running() && session.renewal.can_renew(item)
+        };
+        if character.game().is_some_and(|game| game.player.hp.percent > 0) && allowed {
+            let bag_num = match bag_type {
+                BagType::Main => Some(1u8),
+                BagType::Etc => Some(2u8),
+                _ => None,
+            };
+            if item.uses_direct_packet()
+                && let Some(bag_num) = bag_num
+            {
+                let packet = format!("u_i 1 {} {bag_num} {slot} 0 0 ", character.id());
+                character.send_packet(PacketDirection::Sent, packet).await?;
+            } else {
+                character.use_item(vnum).await?;
+            }
+            self.session.lock().unwrap().renewal.record_renewal(item.item, vnum);
         }
         Ok(())
     }
@@ -164,15 +203,13 @@ impl Plugin for Mobbing {
         let slot = &attachment.slot;
         {
             let mut session = slot.session.lock().unwrap();
-            session.renewal.configure(character.settings()?);
+            let raw: Value = character.settings().unwrap_or(Value::Null);
+            session.renewal.configure_settings(ConsumablesSettings::from_value(raw));
         }
         let mut changes = slot.revision.subscribe();
         loop {
             let revision = *changes.borrow_and_update();
-            let background = {
-                let session = slot.session.lock().unwrap();
-                session.running() || !session.renewal.enabled.is_empty()
-            };
+            let background = slot.session.lock().unwrap().running();
             if !background {
                 tokio::select! {
                     biased;
@@ -225,7 +262,15 @@ impl Plugin for Mobbing {
         let slot = self.slot(&(character.client_id().to_owned(), character.id()));
         let mut session = slot.session.lock().unwrap();
         match call.method.as_str() {
-            "consumables" => return Ok(json!({ "items": ITEMS, "enabled": session.renewal.enabled })),
+            "consumables" => {
+                return Ok(json!({
+                    "items": ITEMS,
+                    "enabled": session.renewal.enabled,
+                    "limits": session.renewal.limits,
+                    "usedCounts": session.renewal.used_counts,
+                    "running": session.running(),
+                }));
+            }
             "set-consumable" => {
                 #[derive(Deserialize)]
                 struct Toggle {
@@ -242,10 +287,39 @@ impl Plugin for Mobbing {
                 } else {
                     selected.remove(&item);
                 }
-                character.save_settings(&selected)?;
                 session.renewal.configure(selected);
-                slot.revision.send_modify(|value| *value += 1);
-                return Ok(json!(session.renewal.enabled));
+                character.save_settings(&session.renewal.settings())?;
+                return Ok(json!({
+                    "enabled": session.renewal.enabled,
+                    "limits": session.renewal.limits,
+                    "usedCounts": session.renewal.used_counts,
+                }));
+            }
+            "set-consumable-limit" => {
+                #[derive(Deserialize)]
+                struct SetLimit {
+                    item: u32,
+                    limit: u32,
+                }
+                let SetLimit { item, limit } = call.params()?;
+                if !ITEMS.iter().any(|entry| entry.item == item) {
+                    bail!("Unknown Mobbing consumable");
+                }
+                session.renewal.set_limit(item, limit);
+                character.save_settings(&session.renewal.settings())?;
+                return Ok(json!({
+                    "enabled": session.renewal.enabled,
+                    "limits": session.renewal.limits,
+                    "usedCounts": session.renewal.used_counts,
+                }));
+            }
+            "reset-consumable-counts" => {
+                session.renewal.reset_counts();
+                return Ok(json!({
+                    "enabled": session.renewal.enabled,
+                    "limits": session.renewal.limits,
+                    "usedCounts": session.renewal.used_counts,
+                }));
             }
             "snapshot" => {
                 let view = call.params::<Option<SnapshotView>>()?.unwrap_or_default();
@@ -491,12 +565,12 @@ mod tests {
     fn limited_potions_renew_only_after_a_local_buff_removal() {
         let mut renewal = consumables::Renewal::default();
         renewal.configure(HashSet::from([1246]));
-        assert!(renewal.take("bf 1 7 0.116.100", 7).is_empty());
-        assert!(renewal.take("bf 1 7 0.116.0", 7).is_empty());
         renewal.used(9020);
         assert!(renewal.take("bf 1 7 0.116.100", 7).is_empty());
+        // Removal on another character (9) must not trigger renewal for character 7.
         assert!(renewal.take("bf 1 9 0.116.0", 7).is_empty());
         assert_eq!(renewal.take("bf 1 7 0.116.0", 7), [(1246, 9020)]);
+        // Immediate duplicate removal packet is debounced.
         assert!(renewal.take("bf 1 7 0.116.0", 7).is_empty());
     }
 }

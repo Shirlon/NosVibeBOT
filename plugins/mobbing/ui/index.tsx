@@ -341,7 +341,9 @@ function Session({ client, contribution }: { client: ClientInfo; contribution: b
           {t('lost')} · {number.format(snapshot.dropped)}
         </Notice>
       )}
-      {showConsumables && <Consumables client={client} items={snapshot.stats.items} onClose={() => setShowConsumables(false)} />}
+      {showConsumables && (
+        <Consumables client={client} running={snapshot.running} items={snapshot.stats.items} onClose={() => setShowConsumables(false)} />
+      )}
     </>
   )
 }
@@ -495,9 +497,28 @@ function ExperienceTable({ tracks }: { tracks: Experience[] }) {
 interface ConsumableOptions {
   items: { item: number }[]
   enabled: number[]
+  limits: Record<string, number>
+  usedCounts: Record<string, number>
+  running: boolean
 }
 
-function Consumables({ client, items, onClose }: { client: ClientInfo; items: ItemCount[]; onClose: () => void }) {
+interface ConsumablesPatch {
+  enabled: number[]
+  limits: Record<string, number>
+  usedCounts: Record<string, number>
+}
+
+function Consumables({
+  client,
+  running,
+  items,
+  onClose,
+}: {
+  client: ClientInfo
+  running: boolean
+  items: ItemCount[]
+  onClose: () => void
+}) {
   const { t, number } = useContext(Text)
   const plugin = usePlugin()
   const dialog = useRef<HTMLDialogElement>(null)
@@ -520,12 +541,14 @@ function Consumables({ client, items, onClose }: { client: ClientInfo; items: It
     }
   }, [plugin])
 
+  const applyPatch = (patch: ConsumablesPatch) =>
+    setOptions((previous) => previous && { ...previous, enabled: patch.enabled, limits: patch.limits, usedCounts: patch.usedCounts })
+
   const update = async (item: number, enabled: boolean) => {
     setBusy(true)
     setError('')
     try {
-      const current = await plugin.call<number[]>('set-consumable', { item, enabled }, client)
-      setOptions((previous) => previous && { ...previous, enabled: current })
+      applyPatch(await plugin.call<ConsumablesPatch>('set-consumable', { item, enabled }, client))
     } catch (reason) {
       setError(errorText(reason))
     } finally {
@@ -533,33 +556,90 @@ function Consumables({ client, items, onClose }: { client: ClientInfo; items: It
     }
   }
 
+  const updateLimit = async (item: number, limit: number) => {
+    setBusy(true)
+    setError('')
+    try {
+      applyPatch(await plugin.call<ConsumablesPatch>('set-consumable-limit', { item, limit: Math.max(0, Math.round(limit)) }, client))
+    } catch (reason) {
+      setError(errorText(reason))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resetCounts = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      applyPatch(await plugin.call<ConsumablesPatch>('reset-consumable-counts', undefined, client))
+    } catch (reason) {
+      setError(errorText(reason))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const hasUsedCounts = options ? Object.values(options.usedCounts).some((count) => count > 0) : false
+
   return (
     <dialog ref={dialog} onClose={onClose} className={styles.dialog} aria-labelledby="mobbing-consumables">
       <Toolbar
         end={
-          <Button tone="line" onClick={() => dialog.current?.close()}>
-            {t('close')}
-          </Button>
+          <>
+            {hasUsedCounts && (
+              <Button small tone="line" disabled={busy} onClick={() => void resetCounts()}>
+                Reset counts
+              </Button>
+            )}
+            <Button tone="line" onClick={() => dialog.current?.close()}>
+              {t('close')}
+            </Button>
+          </>
         }
       >
         <h2 id="mobbing-consumables">{t('consumables')}</h2>
       </Toolbar>
       <p className={styles.note}>{t('renewHint')}</p>
+      {!running && (
+        <Notice tone="warn">Consumables auto-renewal is paused. Press Start / Resume on the main Mobbing bar to activate.</Notice>
+      )}
       {error && <Notice tone="bad">{error}</Notice>}
       {options ? (
         <ul className={styles.ratios}>
-          {options.items.map(({ item }) => (
-            <li key={item}>
-              <label className={styles.toggle}>
+          {options.items.map(({ item }) => {
+            const limit = options.limits[String(item)] ?? 0
+            const count = options.usedCounts[String(item)] ?? 0
+            const reached = limit > 0 && count >= limit
+            return (
+              <li key={item} className={styles.consumableRow}>
                 <GameLabel client={client} kind="item" vnum={item} name={null} />
-                <Switch
-                  checked={options.enabled.includes(item)}
-                  disabled={busy}
-                  onChange={(event) => void update(item, event.target.checked)}
-                />
-              </label>
-            </li>
-          ))}
+                <div className={styles.consumableControls}>
+                  <label className={styles.limitField} title="Max auto-uses (0 = unlimited)">
+                    <span>Max</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={9999}
+                      value={limit}
+                      disabled={busy}
+                      onChange={(event) => void updateLimit(item, Number(event.target.value) || 0)}
+                    />
+                  </label>
+                  {(limit > 0 || count > 0) && (
+                    <span className={styles.useBadge} data-done={reached || undefined}>
+                      {limit > 0 ? `${count}/${limit}` : `${count}×`}
+                    </span>
+                  )}
+                  <Switch
+                    checked={options.enabled.includes(item)}
+                    disabled={busy}
+                    onChange={(event) => void update(item, event.target.checked)}
+                  />
+                </div>
+              </li>
+            )
+          })}
         </ul>
       ) : (
         <Empty title={t('loading')} />
