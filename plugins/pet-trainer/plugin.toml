@@ -1,0 +1,5 @@
+name = "Pet Trainer"
+description = "Automated Pet Trainer SP loop (catch pets, Miniland sparring, batch train, extract essence, evolve) with 3-layer main pet safety."
+authors = ["@Shiryuu"]
+category = "farming"
+default_enabled = true
