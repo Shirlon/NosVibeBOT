@@ -204,20 +204,23 @@ impl Session {
     pub fn take(&mut self, character: u32, batch: PacketBatch) -> Vec<(u32, u32)> {
         self.dropped = self.dropped.saturating_add(batch.dropped);
         if batch.dropped > 0 {
-            self.renewal.disarm();
+            self.renewal.clear_active();
             self.party.clear();
             self.party_known = false;
         }
         let recording = self.running();
         let mut renew = Vec::new();
         for packet in &batch.packets {
+            if packet.direction == PacketDirection::Sent && (packet.text.starts_with("u_i ") || packet.text.starts_with("wear ")) {
+                self.renewal.note_item_packet_sent();
+            }
             if let Some(item) = self.stats.take(packet, character, &self.owners, recording && !packet.injected) {
                 self.renewal.used(item);
             }
             if packet.injected || packet.direction != PacketDirection::Received {
                 continue;
             }
-            if (packet.text.starts_with("bf ") || packet.text.starts_with("vb ")) && !self.renewal.enabled.is_empty() {
+            if packet.text.starts_with("bf ") || packet.text.starts_with("vb ") || packet.text.starts_with("equip ") {
                 renew.extend(self.renewal.take(&packet.text, character));
             }
             self.observe_party(&packet.text, character);

@@ -75,6 +75,7 @@ fn default_event_alerts() -> HashMap<String, bool> {
         ("arena-of-masters", false),
         ("combat-arena", false),
         ("caligor", true),
+        ("frostbite-amarok", true),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -195,6 +196,7 @@ struct EventSpec {
 }
 
 const EVERY_DAY: u8 = 0b0111_1111;
+const WEEKDAYS: u8 = 0b0001_1111;
 const WEEKEND: u8 = (1 << 5) | (1 << 6);
 
 fn event_catalog(hourly_ic_event: bool) -> Vec<EventSpec> {
@@ -331,6 +333,17 @@ fn event_catalog(hourly_ic_event: bool) -> Vec<EventSpec> {
                 EventSlot { hour: 17, minute: 0, duration_mins: 60, channels: "CH 51", days_mask: WEEKEND },
                 EventSlot { hour: 20, minute: 0, duration_mins: 60, channels: "CH 51", days_mask: WEEKEND },
             ],
+        },
+        EventSpec {
+            id: "frostbite-amarok",
+            name: "Frostbite Amarok",
+            category: EventCategory::Raid,
+            note: "Monday – Friday · 12:30, 18:30, 20:30, 22:30 (Act 4)",
+            weekend_only: false,
+            slots: [12u8, 18, 20, 22]
+                .into_iter()
+                .map(|hour| EventSlot { hour, minute: 30, duration_mins: 60, channels: "CH 51", days_mask: WEEKDAYS })
+                .collect(),
         },
     ]
 }
@@ -777,6 +790,23 @@ mod tests {
         assert_eq!(cal_view.next_server_time, "17:00");
         assert_eq!(cal_view.starts_in_secs, 25 * 3600 + 10 * 60);
 
+        // Frostbite Amarok (Mon-Fri): on Friday 15:50 CET, next is 18:30 CET (2h40m away)
+        let amarok = catalog.iter().find(|e| e.id == "frostbite-amarok").unwrap();
+        let amarok_view = evaluate_event(amarok, friday_1550_cet, true);
+        assert!(!amarok_view.active);
+        assert_eq!(amarok_view.next_server_time, "18:30");
+        assert_eq!(amarok_view.next_channels, "CH 51");
+        assert_eq!(amarok_view.starts_in_secs, 2 * 3600 + 40 * 60);
+
+        // On Friday 22:45 CET: active (22:30 - 23:30) and next skips Sat & Sun to Monday 12:30 CET (61h45m away)
+        let friday_2245_cet = berlin_wall_to_utc(2026, 12, 18, 22, 45);
+        let amarok_late = evaluate_event(amarok, friday_2245_cet, true);
+        assert!(amarok_late.active);
+        assert_eq!(amarok_late.active_channels.as_deref(), Some("CH 51"));
+        assert_eq!(amarok_late.ends_in_secs, Some(45 * 60));
+        assert_eq!(amarok_late.next_server_time, "12:30");
+        assert_eq!(amarok_late.starts_in_secs, 61 * 3600 + 45 * 60);
+
         let hourly_catalog = event_catalog(true);
         let ic_hourly = hourly_catalog.iter().find(|e| e.id == "instant-combat").unwrap();
         let friday_1450_cet = berlin_wall_to_utc(2026, 12, 18, 14, 50);
@@ -793,7 +823,7 @@ mod tests {
 
         let overview =
             plugin.call(Call { host: host.clone(), character: None, method: "overview".into(), params: Value::Null }).await.unwrap();
-        assert_eq!(overview["events"].as_array().unwrap().len(), 12);
+        assert_eq!(overview["events"].as_array().unwrap().len(), 13);
 
         let tested = plugin.call(Call { host, character: None, method: "test_notification".into(), params: Value::Null }).await.unwrap();
         assert_eq!(tested["recentAlerts"].as_array().unwrap().len(), 1);
