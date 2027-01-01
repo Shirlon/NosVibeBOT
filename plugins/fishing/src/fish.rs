@@ -1,6 +1,6 @@
-//! Packet parser and helpers for Fishing SP automation.
+//! Packet parser and helpers for Fishing SP automation & NPC fish selling.
 //!
-//! Packet meanings follow the MIT-licensed `FishBot-v2` reference:
+//! Fishing packets follow the MIT-licensed `FishBot-v2` reference:
 //! - `guri 6 1 <selfId> 30` -> normal fish bite
 //! - `guri 6 1 <selfId> 31` -> legendary fish bite
 //! - `guri 6 1 <selfId> 0`  -> fishing cycle ended, ready to cast again
@@ -8,6 +8,13 @@
 //! - `sayi 1 <selfId> <type> 2497 ...` -> out of bait
 //! - `sr <castId>` / `eff 1 <selfId> 8` -> skill cooldown updates
 //! - `c_map <...> 1` / `tp 1 <selfId> ...` -> safety stop on map change or teleport
+//!
+//! Verified official NPC shop & fish selling packets:
+//! - Open shop: `ncif 2 <npc_id>` -> `npc_req 2 <npc_id>` -> `shopping 0 0 2 <npc_id>` (confirmed by `n_inv 2 <npc_id> ...`)
+//! - Sell stack: `sell 2 <npc_id> <bag_tab> <slot> <quantity> 0` (`bag_tab = 2` for Etc)
+//! - Close shop: `shopclose`
+
+use nosvibebot_plugin_api::game::BagType;
 
 pub const THROW_ROD_CAST_ID: u16 = 1;
 pub const REEL_IN_CAST_ID: u16 = 2;
@@ -22,6 +29,41 @@ pub const BAIT_ITEM_VNUM: u32 = 2614;
 pub const EXP_BUFF_VNUM: u32 = 1007;
 pub const FISH_LINE_VNUM: u32 = 1008;
 pub const PRO_BAIT_VNUM: u32 = 1009;
+
+/// Fishing SP fish vnums in `Item.dat` (`10400..=10478` currently; room up to `10599` for future acts).
+pub const FISH_VNUM_MIN: u32 = 10_400;
+pub const FISH_VNUM_MAX: u32 = 10_599;
+pub const ETC_BAG_TAB: u8 = 2;
+pub const SHOP_CLOSE_PACKET: &str = "shopclose";
+
+/// Whether an item in the player's inventory is a Fishing SP fish.
+pub fn is_fish_item(bag_type: BagType, vnum: u32, item_type: Option<u8>, item_subtype: Option<u8>) -> bool {
+    if bag_type != BagType::Etc {
+        return false;
+    }
+    if (FISH_VNUM_MIN..=FISH_VNUM_MAX).contains(&vnum) {
+        return true;
+    }
+    vnum >= FISH_VNUM_MIN && item_type == Some(3) && item_subtype == Some(0)
+}
+
+/// Exact NPC sell value for one unit of an item, verified against official `Item.dat` and live `gold` deltas.
+/// `Etc` sell items (`item_type == 3`, including all Fishing SP fish) sell for 100% of `Item.dat` price.
+pub fn npc_sell_price(vnum: u32, catalog_price: u32, item_type: Option<u8>) -> u64 {
+    if item_type == Some(3) || (FISH_VNUM_MIN..=FISH_VNUM_MAX).contains(&vnum) {
+        u64::from(catalog_price)
+    } else {
+        u64::from(catalog_price) / 20
+    }
+}
+
+pub fn shopping_packet(npc_id: u32) -> String {
+    format!("shopping 0 0 2 {npc_id}")
+}
+
+pub fn sell_packet(npc_id: u32, bag_tab: u8, slot: u16, quantity: u16) -> String {
+    format!("sell 2 {npc_id} {bag_tab} {slot} {quantity} 0")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FishEvent {
@@ -128,5 +170,17 @@ mod tests {
         assert_eq!(parse_packet("c_map 0 1 0", 7), None);
         assert_eq!(parse_packet("tp 1 7 25 40 0", 7), Some(FishEvent::Teleported));
         assert_eq!(parse_packet("tp 1 99 25 40 0", 7), None);
+    }
+
+    #[test]
+    fn identifies_fish_and_formats_npc_sell_packets() {
+        assert!(is_fish_item(BagType::Etc, 10477, Some(3), Some(0)));
+        assert!(!is_fish_item(BagType::Etc, BAIT_ITEM_VNUM, Some(5), Some(0)));
+        assert!(!is_fish_item(BagType::Equipment, 10477, Some(3), Some(0)));
+
+        assert_eq!(npc_sell_price(10477, 170_000, Some(3)), 170_000);
+        assert_eq!(npc_sell_price(2614, 500, Some(5)), 25);
+        assert_eq!(shopping_packet(10890), "shopping 0 0 2 10890");
+        assert_eq!(sell_packet(10890, ETC_BAG_TAB, 59, 2), "sell 2 10890 2 59 2 0");
     }
 }
