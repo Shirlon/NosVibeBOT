@@ -81,7 +81,7 @@ export const STEP_KINDS: StepKind[] = [
     type: 'kill_monsters',
     label: 'Kill monsters around',
     group: 'Fight',
-    hint: 'Fight some monsters around until none is left, without the bot.',
+    hint: 'Fight matching monsters around (or set radius 0 to roam the whole map using A* pathfinding and grab quest drops).',
     create: () => ({ type: 'kill_monsters', radius: 8, timeoutSeconds: 0 }),
   },
   {
@@ -167,6 +167,13 @@ export const STEP_KINDS: StepKind[] = [
     group: 'Time-space',
     hint: 'Walk to an NPC by vnum and send a choice/quest action (e.g. n_run 14 0), filling in its live entity ID automatically.',
     create: () => ({ type: 'npc_run', npc: { vnum: 0, name: '' }, command: 'n_run 14 0' }),
+  },
+  {
+    type: 'npc_quests',
+    label: 'NPC quests (accept / turn in)',
+    group: 'Time-space',
+    hint: 'Walk to a quest NPC, turn in completed quests, claim rewards, and accept available quests up to the max limit (5 for Act 5).',
+    create: () => ({ type: 'npc_quests', npc: { vnum: 0, name: '' }, mode: 'both', maxQuests: 5 }),
   },
   {
     type: 'answer_prompt',
@@ -433,8 +440,10 @@ export function stepText(step: Step): string {
       return `Use ${refName(step.item, 'an item')}`
     case 'cast_skill':
       return `Cast ${refName(step.skill, 'a skill')} ${step.target === 'member' ? `on ${step.member || 'another character'}` : CAST_TARGET[step.target]}`
-    case 'kill_monsters':
-      return `Kill ${step.monsters?.length ? step.monsters.map((m) => m.name || `#${m.vnum}`).join(', ') : 'the monsters'} within ${step.radius} cells`
+    case 'kill_monsters': {
+      const target = step.monsters?.length ? step.monsters.map((m) => m.name || `#${m.vnum}`).join(', ') : 'the monsters'
+      return step.radius === 0 ? `Kill ${target} across the whole map` : `Kill ${target} within ${step.radius} cells`
+    }
     case 'pick_up_items':
       return `Pick up items within ${step.radius} cells`
     case 'walk_path': {
@@ -493,6 +502,13 @@ export function stepText(step: Step): string {
     }
     case 'npc_run':
       return `Run “${step.command || '…'}” on ${refName(step.npc, 'an NPC')}`
+    case 'npc_quests': {
+      const who = refName(step.npc, 'an NPC')
+      const max = step.maxQuests ?? 5
+      if (step.mode === 'turn_in_only') return `Turn in quests at ${who}`
+      if (step.mode === 'accept_only') return `Accept quests (max ${max}) from ${who}`
+      return `Turn in & accept quests (max ${max}) at ${who}`
+    }
     case 'answer_prompt': {
       const choice = step.choice === 'no' ? 'No' : 'Yes'
       return step.contains ? `Answer ${choice} to prompt containing “${step.contains}”` : `Answer ${choice} to next prompt`
@@ -541,6 +557,7 @@ export const CHECK_KINDS: CheckKind[] = [
   { type: 'dead', label: 'Character is dead', create: () => ({ type: 'dead', not: false }) },
   { type: 'has_quest', label: 'Has active quest', create: () => ({ type: 'has_quest', questId: 0, not: false }) },
   { type: 'quest_completed', label: 'Quest completed', create: () => ({ type: 'quest_completed', questId: 0, not: false }) },
+  { type: 'active_quests', label: 'Active quests count', create: () => ({ type: 'active_quests', cmp: 'below', value: 5 }) },
 ]
 
 export const checkKindOf = (type: CheckType) => CHECK_KINDS.find((kind) => kind.type === type) ?? CHECK_KINDS[0]!
@@ -591,6 +608,8 @@ export function checkText(check: Check): string {
       const q = check.questId > 0 ? `quest #${check.questId}` : 'main quest'
       return not(`${q} completed`, `${q} not completed`)
     }
+    case 'active_quests':
+      return number('active quests')
     case 'of':
       return `${check.character}: ${checkText(check.check)}`
   }
@@ -653,6 +672,7 @@ const PACKET_STEPS: StepType[] = [
   'finish_time_space',
   'clear_time_space',
   'npc_run',
+  'npc_quests',
   'answer_prompt',
   'interact_object',
   'claim_quest_reward',

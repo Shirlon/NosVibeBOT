@@ -761,6 +761,13 @@ impl HostApi for PluginHost {
     async fn image(&self, client_id: &str, image: ImageRef) -> Result<Option<Vec<u8>>> {
         self.runtime.image(client_id, image).await
     }
+
+    fn token_state(&self, client_id: &str, character_id: u32) -> nosvibebot_game::TokenState {
+        if self.instance.running().is_err() {
+            return nosvibebot_game::TokenState::default();
+        }
+        self.session_of(client_id, character_id).map(|session| session.token_state()).unwrap_or_default()
+    }
 }
 
 fn line_of((seq, line): (u64, log::Line)) -> LogLine {

@@ -170,3 +170,100 @@ fn the_macros_at_hand_are_those_of_the_loadout_that_the_library_holds() {
     assert_eq!(bots.stored_config(MACRO).unwrap().name, "Sell");
     assert!(bots.macros("nobody").is_empty());
 }
+
+#[test]
+fn sync_sp_skills_switches_skills_config_for_remembered_sp() {
+    const SP1: &str = "00000000-0000-4000-8000-000000000011";
+    const SP4: &str = "00000000-0000-4000-8000-000000000012";
+    let folder = Folder::new();
+    let (library, bots) = bots(&folder);
+    let sp1: Config = serde_json::from_value(json!({ "id": SP1, "name": "War", "kind": "skills", "config": [] })).unwrap();
+    let sp4: Config = serde_json::from_value(json!({ "id": SP4, "name": "Zerk", "kind": "skills", "config": [] })).unwrap();
+    library.put(&[sp1, sp4]).unwrap();
+
+    let mut loadout = Loadout { skills: Some(SP1.into()), ..Loadout::default() };
+    loadout.skills_by_sp.insert(100, SP1.into());
+    loadout.skills_by_sp.insert(400, SP4.into());
+    let _ = bots.equip("c", 7, loadout);
+
+    assert_eq!(bots.sync_sp_skills("c", 7, 100), SpSync::Unchanged, "already equipped");
+    assert_eq!(bots.sync_sp_skills("c", 7, 400), SpSync::Switched, "should switch to SP 400 config");
+    assert_eq!(library.loadout(7).skills.as_deref(), Some(SP4));
+    assert_eq!(bots.sync_sp_skills("c", 7, 999), SpSync::NeedsSkillMatch, "unmapped SP asks for live skill matching");
+    assert_eq!(library.loadout(7).skills.as_deref(), Some(SP4));
+
+    // Respect auto_switch_skills = false.
+    let mut disabled = library.loadout(7);
+    disabled.auto_switch_skills = false;
+    let _ = bots.equip("c", 7, disabled);
+    assert_eq!(bots.sync_sp_skills("c", 7, 100), SpSync::Disabled);
+    assert_eq!(library.loadout(7).skills.as_deref(), Some(SP4));
+}
+
+#[test]
+fn match_sp_skills_from_live_switches_berserker_to_stonebreaker_without_prior_mapping() {
+    use nosvibebot_game::Skill;
+
+    const ZERK: &str = "00000000-0000-4000-8000-000000000021";
+    const STONE: &str = "00000000-0000-4000-8000-000000000022";
+    let folder = Folder::new();
+    let (library, bots) = bots(&folder);
+
+    let zerk: Config = serde_json::from_value(json!({
+        "id": ZERK,
+        "name": "Berserker",
+        "kind": "skills",
+        "config": {
+            "rules": [
+                { "vnum": 901, "name": "Armor Break", "icon": 0, "enabled": true },
+                { "vnum": 902, "name": "Spinning Crusher", "icon": 0, "enabled": true },
+                { "vnum": 5000, "caster": "pet", "name": "Otter Voke", "icon": 0, "enabled": true }
+            ]
+        }
+    }))
+    .unwrap();
+    let stone: Config = serde_json::from_value(json!({
+        "id": STONE,
+        "name": "Stonebreaker",
+        "kind": "skills",
+        "config": {
+            "rules": [
+                { "vnum": 1901, "name": "Quake", "icon": 0, "enabled": true },
+                { "vnum": 1902, "name": "Boulder Smash", "icon": 0, "enabled": true },
+                { "vnum": 5000, "caster": "pet", "name": "Otter Voke", "icon": 0, "enabled": true }
+            ]
+        }
+    }))
+    .unwrap();
+    library.put(&[zerk, stone]).unwrap();
+
+    // Character starts with Berserker config equipped and NO skills_by_sp entries yet.
+    let _ = bots.equip("c", 7, Loadout { skills: Some(ZERK.into()), ..Loadout::default() });
+
+    let mk_skill = |vnum: u32, cast_id: u16| Skill {
+        vnum,
+        cast_id,
+        name: String::new(),
+        icon: 0,
+        range: 2,
+        castable: true,
+        target: None,
+        cooldown: None,
+    };
+
+    // First, live skills are Berserker's -> keeps Berserker AND remembers portrait 404.
+    let zerk_live = [mk_skill(901, 1), mk_skill(902, 2)];
+    assert!(!bots.match_sp_skills_from_live("c", 7, 404, &zerk_live));
+    assert_eq!(library.loadout(7).skills_by_sp.get(&404).map(String::as_str), Some(ZERK));
+
+    // Character swaps to Stonebreaker (portrait 411) -> automatically switches to Stonebreaker config!
+    assert_eq!(bots.sync_sp_skills("c", 7, 411), SpSync::NeedsSkillMatch);
+    let stone_live = [mk_skill(1901, 1), mk_skill(1902, 2)];
+    assert!(bots.match_sp_skills_from_live("c", 7, 411, &stone_live));
+    assert_eq!(library.loadout(7).skills.as_deref(), Some(STONE));
+    assert_eq!(library.loadout(7).skills_by_sp.get(&411).map(String::as_str), Some(STONE));
+
+    // Swapping back to Berserker is now instant via sync_sp_skills!
+    assert_eq!(bots.sync_sp_skills("c", 7, 404), SpSync::Switched);
+    assert_eq!(library.loadout(7).skills.as_deref(), Some(ZERK));
+}

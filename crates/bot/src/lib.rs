@@ -18,16 +18,17 @@ mod runner;
 mod tests;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
 use anyhow::{Result, bail};
 use nosvibebot_configs::{
     bot::{BotConfig, BotStatus},
-    config::{Config, Loadout, PacketsConfig},
+    config::{Config, ConfigBody, Loadout, PacketsConfig},
     macros::BotHelp,
 };
+use nosvibebot_game::Skill;
 use nosvibebot_gamefiles::GameFiles;
 pub use runner::{MacroStarter, PacketBlocker};
 
@@ -107,6 +108,19 @@ pub struct Described {
     pub status: BotStatus,
     /// What the loadout says about packets, if it says anything.
     pub packets: Option<PacketsConfig>,
+}
+
+/// Outcome of checking whether a character's equipped SP needs a different Skills config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpSync {
+    /// Active Skills config was switched to the remembered config for this SP.
+    Switched,
+    /// Already using the remembered Skills config for this SP.
+    Unchanged,
+    /// No remembered Skills config exists for this SP yet; caller may match using live skills.
+    NeedsSkillMatch,
+    /// `loadout.auto_switch_skills` is disabled.
+    Disabled,
 }
 
 impl Bot {
@@ -194,6 +208,103 @@ impl Bots {
         bot.loadout = loadout;
         bot.reload(&self.library);
         (bot.describe(), kept)
+    }
+
+    /// Switches `loadout.skills` automatically when the character equips an SP (identified by
+    /// `portrait_icon`) that has a remembered Skills config in `loadout.skills_by_sp`.
+    pub fn sync_sp_skills(&self, client_id: &str, character_id: u32, portrait_icon: u16) -> SpSync {
+        let mut bots = self.bots.lock().unwrap();
+        let bot = bot_of(&mut bots, &self.library, client_id, character_id);
+        if !bot.loadout.auto_switch_skills {
+            return SpSync::Disabled;
+        }
+        let Some(mapped_id) = bot.loadout.skills_by_sp.get(&portrait_icon).cloned() else {
+            return SpSync::NeedsSkillMatch;
+        };
+        if self.library.config(&mapped_id).is_none() {
+            bot.loadout.skills_by_sp.remove(&portrait_icon);
+            let _ = self.library.equip(character_id, bot.loadout.clone());
+            return SpSync::NeedsSkillMatch;
+        }
+        if bot.loadout.skills.as_deref() == Some(mapped_id.as_str()) {
+            return SpSync::Unchanged;
+        }
+        bot.loadout.skills = Some(mapped_id);
+        let _ = self.library.equip(character_id, bot.loadout.clone());
+        bot.reload(&self.library);
+        SpSync::Switched
+    }
+
+    /// Matches a character's live skills against all `Skills` configs in the library when
+    /// `portrait_icon` has no explicit entry in `loadout.skills_by_sp` yet. Switches
+    /// `loadout.skills` and remembers the link in `skills_by_sp` when a library config matches
+    /// the equipped SP's skill VNUMs better than the current one. Returns `true` if the active
+    /// Skills config changed.
+    pub fn match_sp_skills_from_live(&self, client_id: &str, character_id: u32, portrait_icon: u16, live_skills: &[Skill]) -> bool {
+        let mut live_vnums: HashSet<u32> = live_skills.iter().filter(|s| s.castable).map(|s| s.vnum).collect();
+        if live_vnums.is_empty() {
+            live_vnums = live_skills.iter().map(|s| s.vnum).collect();
+        }
+        if live_vnums.is_empty() {
+            return false;
+        }
+
+        let mut bots = self.bots.lock().unwrap();
+        let bot = bot_of(&mut bots, &self.library, client_id, character_id);
+        if !bot.loadout.auto_switch_skills {
+            return false;
+        }
+        if bot.loadout.skills_by_sp.get(&portrait_icon).is_some_and(|id| self.library.config(id).is_some()) {
+            return false;
+        }
+
+        let score_of = |config: &Config| -> Option<(usize, usize)> {
+            let ConfigBody::Skills(skills) = &config.body else {
+                return None;
+            };
+            let player_vnums: HashSet<u32> = skills.rules.iter().filter(|r| r.caster.is_none()).map(|r| r.vnum).collect();
+            if player_vnums.is_empty() {
+                return None;
+            }
+            let matched = player_vnums.iter().filter(|v| live_vnums.contains(v)).count();
+            if matched == 0 {
+                return None;
+            }
+            let ratio_bps = (matched * 10_000) / player_vnums.len();
+            Some((matched, ratio_bps))
+        };
+
+        let all_configs = self.library.configs();
+        let current_score =
+            bot.loadout.skills.as_deref().and_then(|id| all_configs.iter().find(|c| c.id == id)).and_then(score_of).unwrap_or((0, 0));
+
+        let best = all_configs
+            .iter()
+            .filter_map(|config| score_of(config).map(|score| (config.id.as_str(), score)))
+            .max_by_key(|(_, score)| *score);
+
+        let Some((best_id, best_score)) = best else {
+            return false;
+        };
+
+        if bot.loadout.skills.as_deref() == Some(best_id) {
+            if best_score.0 >= 1 {
+                bot.loadout.skills_by_sp.insert(portrait_icon, best_id.to_owned());
+                let _ = self.library.equip(character_id, bot.loadout.clone());
+            }
+            return false;
+        }
+
+        if best_score.0 > current_score.0 || (best_score.0 == current_score.0 && best_score.1 > current_score.1) {
+            let chosen = best_id.to_owned();
+            bot.loadout.skills = Some(chosen.clone());
+            bot.loadout.skills_by_sp.insert(portrait_icon, chosen);
+            let _ = self.library.equip(character_id, bot.loadout.clone());
+            bot.reload(&self.library);
+            return true;
+        }
+
+        false
     }
 
     /// Has the bots follow configs the library took as they are now. Returns the clients

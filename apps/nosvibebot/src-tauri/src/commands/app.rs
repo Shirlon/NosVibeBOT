@@ -67,6 +67,19 @@ pub fn set_minimize_to_tray(runtime: Shared<'_>, on: bool) -> Answer<SettingsVie
     runtime.set_minimize_to_tray(on)
 }
 
+/// Registers and persists the global Windows hotkey that starts/stops the main bot.
+#[tauri::command]
+pub fn set_bot_hotkey(
+    runtime: Shared<'_>,
+    hotkeys: tauri::State<'_, crate::hotkey::HotkeyManager>,
+    hotkey: Option<String>,
+    all_clients: bool,
+) -> Answer<SettingsView> {
+    let normalized = hotkey.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    hotkeys.apply(normalized)?;
+    runtime.set_bot_hotkey(normalized.map(str::to_owned), all_clients)
+}
+
 /// Whether the game and NosVibeBOT show made-up names for all characters.
 #[tauri::command]
 pub fn set_anonymous_names(runtime: Shared<'_>, on: bool) -> Answer<SettingsView> {

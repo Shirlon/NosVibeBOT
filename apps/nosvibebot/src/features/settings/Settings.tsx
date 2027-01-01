@@ -69,6 +69,7 @@ export function SettingsPage({ path, characters }: { path: string[]; characters:
           <>
             <Updates />
             <GameData />
+            <Shortcuts />
             <MobbingLanguage />
             <Window />
           </>
@@ -384,6 +385,148 @@ function Privacy({ characters }: { characters: Character[] }) {
       {choosing && settings && (
         <NamesDialog characters={characters} chosen={settings.chosenNames} onSave={choose} onClose={() => setChoosing(false)} />
       )}
+    </Section>
+  )
+}
+
+function formatKeyboardEvent(event: KeyboardEvent): string | null {
+  const { key, code } = event
+  if (key === 'Control' || key === 'Shift' || key === 'Alt' || key === 'Meta') return null
+  if (key === 'Escape') return 'ESCAPE'
+
+  let main: string | null
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(key)) {
+    main = key
+  } else if (/^Key[A-Z]$/.test(code)) {
+    main = code.slice(3)
+  } else if (/^Digit[0-9]$/.test(code)) {
+    main = code.slice(5)
+  } else if (/^Numpad[0-9]$/.test(code)) {
+    main = `Num${code.slice(6)}`
+  } else {
+    const map: Record<string, string> = {
+      Space: 'Space',
+      Tab: 'Tab',
+      Enter: 'Enter',
+      Backspace: 'Backspace',
+      Insert: 'Insert',
+      Delete: 'Delete',
+      Home: 'Home',
+      End: 'End',
+      PageUp: 'PageUp',
+      PageDown: 'PageDown',
+      Pause: 'Pause',
+      ScrollLock: 'ScrollLock',
+      NumpadMultiply: 'Num*',
+      NumpadAdd: 'Num+',
+      NumpadSubtract: 'Num-',
+      NumpadDecimal: 'Num.',
+      NumpadDivide: 'Num/',
+      Minus: '-',
+      Equal: '=',
+      BracketLeft: '[',
+      BracketRight: ']',
+      Semicolon: ';',
+      Quote: "'",
+      Comma: ',',
+      Period: '.',
+      Slash: '/',
+      Backquote: '`',
+      Backslash: '\\',
+    }
+    main = map[code] ?? null
+  }
+  if (!main) return null
+
+  const parts: string[] = []
+  if (event.ctrlKey) parts.push('Ctrl')
+  if (event.altKey) parts.push('Alt')
+  if (event.shiftKey) parts.push('Shift')
+  parts.push(main)
+  return parts.join('+')
+}
+
+/** Global Windows keyboard shortcuts. */
+function Shortcuts() {
+  const { settings, error, change } = useSettings()
+  const [recording, setRecording] = useState(false)
+  const [hint, setHint] = useState<string>()
+  const hotkey = settings?.botHotkey
+  const allClients = settings?.botHotkeyAll ?? false
+
+  useEffect(() => {
+    if (!recording) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault()
+      event.stopPropagation()
+      const spec = formatKeyboardEvent(event)
+      if (!spec) return
+      if (spec === 'ESCAPE') {
+        setRecording(false)
+        setHint(undefined)
+        return
+      }
+      setRecording(false)
+      setHint(undefined)
+      void change(commands.setBotHotkey(spec, allClients)).catch(ignore)
+    }
+    const onBlur = () => setRecording(false)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [recording, allClients, change])
+
+  return (
+    <Section icon="sliders" title="Shortcuts" summary="Global Windows hotkeys that work even while the game window is focused.">
+      <Row
+        title="Start / stop main bot"
+        control={
+          <div className="settings-buttons">
+            <button
+              type="button"
+              className={recording ? 'btn btn-go' : 'btn btn-line'}
+              disabled={!settings}
+              onClick={() => {
+                setRecording((v) => !v)
+                setHint(recording ? undefined : 'Press any key or combination (Esc to cancel)…')
+              }}
+            >
+              {recording ? 'Press keys…' : hotkey ? hotkey : 'Set keybind'}
+            </button>
+            {hotkey && !recording && (
+              <button
+                type="button"
+                className="btn btn-line"
+                disabled={!settings}
+                onClick={() => void change(commands.setBotHotkey(undefined, allClients)).catch(ignore)}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        }
+      >
+        Press this keybind anywhere in Windows or in-game to start or stop the main bot without clicking into NosVibeBOT.
+      </Row>
+      <Row
+        title="Toggle all connected characters"
+        control={
+          <Switch
+            checked={allClients}
+            disabled={!settings}
+            onChange={(e) => void change(commands.setBotHotkey(hotkey, e.target.checked)).catch(ignore)}
+            aria-label="Toggle all connected characters with hotkey"
+          />
+        }
+      >
+        Off: toggles the currently focused game window (or stops running bots / starts the first connected character). On: starts or stops
+        every connected character at once.
+      </Row>
+      {hint && <Status>{hint}</Status>}
+      {error && <Status tone="bad">{error}</Status>}
     </Section>
   )
 }

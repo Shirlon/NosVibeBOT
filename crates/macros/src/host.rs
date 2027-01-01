@@ -72,6 +72,11 @@ pub trait Host: Send + Sync + 'static {
     /// `n_run 6 0`), from the game files of the client's installation; `None` when the
     /// dialog has a choice to make, or the game files cannot tell.
     fn dialog_answer(&self, client_id: &str, dialog: u32) -> BoxFuture<'static, Option<String>>;
+    /// Quest `(accept_ids, turn_in_ids)` offered by `npctalk.dat` dialog `dialog`
+    /// (`n_run 3006 <qid>` and `n_run 200 <qid>` buttons).
+    fn dialog_quest_actions(&self, _client_id: &str, _dialog: u32) -> BoxFuture<'static, (Vec<u32>, Vec<u32>)> {
+        Box::pin(async { (Vec::new(), Vec::new()) })
+    }
     /// Returns the `npctalk.dat` dialog ID if `(script_id, step_id)` in `tutorial.dat` is
     /// a `talk` cutscene step; `None` for non-dialog script steps (`quest`, `q_complete`, …).
     fn script_dialog(&self, _client_id: &str, _script_id: u32, _step_id: u32) -> BoxFuture<'static, Option<u32>> {

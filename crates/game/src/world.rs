@@ -530,6 +530,30 @@ pub struct GameState {
     pub map: Map,
 }
 
+/// SP11 skills that activate `bcard 124.3` (Token Enhancement Mode) so the next
+/// token-consuming skill fires in its enhanced form:
+/// - `365`: Stonebreaker (Swordsman SP11) — Mineral Injection (card `4140`)
+/// - `1853`: Fog Hunter (Archer SP11) — Pressurised Gas (card `4152`)
+/// - `1863`: Fire Storm (Mage SP11) — Firepower Enhancement (card `4163`)
+/// - `1873`: Thunderer (Martial Artist SP11) — Battery Amp (card `4177`)
+pub const TOKEN_ENHANCER_SKILLS: [u32; 4] = [365, 1853, 1863, 1873];
+
+/// Buff card ids (`bf 1 <id> 0.<card>.<tenths>`) corresponding to `bcard 124.3`
+/// ("Token enhancement buff active").
+pub const TOKEN_ENHANCEMENT_CARDS: [u16; 4] = [4140, 4152, 4163, 4177];
+
+/// Live specialist token state tracked from incoming game packets (`ftpt 8` and `bf 1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenState {
+    /// Loaded SP tokens (e.g. `0..=2` on SP11, from `ftpt 8 <gauge> <tokens>`).
+    pub tokens: u8,
+    /// Current token gauge progress (`0..=100`, from `ftpt 8 <gauge> <tokens>`).
+    pub gauge: u8,
+    /// Whether a `124.3` token-enhancement mode buff (e.g. Injection Mode `4140`) is active.
+    pub enhancement_active: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

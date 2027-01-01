@@ -1,5 +1,6 @@
 //! Starting a time-space whenever it offers to (`timespace.start()`, and `timespace.enter()`
-//! with `start`).
+//! with `start`), plus passive tracking of live Time-Space packets (`rbr`, `rsfn`, `rsfp`,
+//! `evnt`, `score`) so `timespace.clear()` works even when started `already inside`.
 //!
 //! The server offers it with `dlgi <yes> <no> …`, the yes packet being `#rstart^…`, and
 //! not always on entering: in some time-spaces it comes when the character first steps onto
@@ -8,10 +9,11 @@
 //! its yes packet in the game's place (so no box is left on the screen), and any other
 //! `dlgi` is handed to the game after all.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use nosvibebot_configs::macros::LogLevel;
-use nosvibebot_game::packets::{PacketDirection, PacketRule};
+use nosvibebot_game::packets::{Packet, PacketDirection, PacketRule};
 use tokio::{
     sync::{broadcast::error::RecvError, watch},
     task::AbortHandle,
@@ -21,6 +23,83 @@ use super::{ClientShared, PacketListener, hold::PacketHold};
 use nosvibebot_link::{GameLink, api, call};
 
 const DLGI: &str = "dlgi";
+
+/// Passive per-client Time-Space state observed from incoming packets (`rbr`, `rsfn`, `rsfp`,
+/// `evnt`, `score`). Persists across macro starts so `ClearTimeSpace` in `already inside` mode
+/// still knows the full room grid and current `(gx, gy)` room.
+#[derive(Debug, Clone, Default)]
+pub struct TimeSpaceTracker {
+    pub ts_id: Option<u32>,
+    pub rooms: HashMap<(i32, i32), i32>,
+    pub start_room: Option<(i32, i32)>,
+    pub current_room: Option<(i32, i32)>,
+    pub scored: bool,
+}
+
+impl TimeSpaceTracker {
+    pub fn observe(&mut self, packet: &Packet) {
+        if packet.direction != PacketDirection::Received || packet.injected {
+            return;
+        }
+        let text = packet.text.trim();
+        let mut parts = text.split_whitespace();
+        match parts.next() {
+            Some("rbr") => {
+                // `rbr <ts_id>.<...> ...`
+                if let Some(first) = parts.next()
+                    && let Some(id_str) = first.split('.').next()
+                    && let Ok(id) = id_str.parse::<u32>()
+                {
+                    self.ts_id = Some(id);
+                }
+            }
+            Some("rsfn") => {
+                if let (Some(x), Some(y), Some(status)) = (
+                    parts.next().and_then(|v| v.parse::<i32>().ok()),
+                    parts.next().and_then(|v| v.parse::<i32>().ok()),
+                    parts.next().and_then(|v| v.parse::<i32>().ok()),
+                ) {
+                    if self.scored {
+                        self.rooms.clear();
+                        self.start_room = None;
+                        self.current_room = None;
+                        self.scored = false;
+                    }
+                    self.rooms.insert((x, y), status);
+                    if status == 0 && self.start_room.is_none() {
+                        self.start_room = Some((x, y));
+                    }
+                }
+            }
+            Some("rsfp") => {
+                if let (Some(x), Some(y)) =
+                    (parts.next().and_then(|v| v.parse::<i32>().ok()), parts.next().and_then(|v| v.parse::<i32>().ok()))
+                {
+                    if x < 0 || y < 0 {
+                        // `rsfp 0 -1` signals leaving the Time-Space grid.
+                        self.rooms.clear();
+                        self.start_room = None;
+                        self.current_room = None;
+                        self.scored = false;
+                    } else {
+                        self.current_room = Some((x, y));
+                        if self.start_room.is_none() {
+                            self.start_room = Some((x, y));
+                        }
+                    }
+                }
+            }
+            Some("score") => {
+                self.scored = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn clear_score(&mut self) {
+        self.scored = false;
+    }
+}
 
 /// The yes packet of a `dlgi` that offers to start a time-space.
 pub fn start_offer(text: &str) -> Option<&str> {
@@ -115,11 +194,37 @@ pub type StarterSlot = Mutex<Option<Starter>>;
 mod tests {
     use super::*;
 
+    fn recv(text: &str) -> Packet {
+        Packet { seq: 0, time: 0, direction: PacketDirection::Received, text: text.into(), injected: false, blocked: false }
+    }
+
     #[test]
     fn finds_the_offer_to_start() {
         assert_eq!(start_offer("dlgi #rstart^1 rstart 92 0 0"), Some("#rstart^1"));
         assert_eq!(start_offer("dlgi #rstart^1^5 rstart 92"), Some("#rstart^1^5"));
         assert_eq!(start_offer("dlgi #guri^4 #guri^5 1"), None);
         assert_eq!(start_offer("dlg #rstart^1 rstart"), None);
+    }
+
+    #[test]
+    fn tracks_passive_timespace_grid_and_resets_on_leave() {
+        let mut tracker = TimeSpaceTracker::default();
+        tracker.observe(&recv("rbr 2501.0.1 1 15 70 99"));
+        tracker.observe(&recv("rsfn 3 11 0"));
+        tracker.observe(&recv("rsfn 3 10 1"));
+        tracker.observe(&recv("rsfp 3 11"));
+        assert_eq!(tracker.ts_id, Some(2501));
+        assert_eq!(tracker.rooms.len(), 2);
+        assert_eq!(tracker.start_room, Some((3, 11)));
+        assert_eq!(tracker.current_room, Some((3, 11)));
+        assert!(!tracker.scored);
+
+        tracker.observe(&recv("score 0 100 0 0 0 0 0 0 0 0 0 0"));
+        assert!(tracker.scored);
+
+        tracker.observe(&recv("rsfp 0 -1"));
+        assert!(tracker.rooms.is_empty());
+        assert_eq!(tracker.current_room, None);
+        assert!(!tracker.scored);
     }
 }

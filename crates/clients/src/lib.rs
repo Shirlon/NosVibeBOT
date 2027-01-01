@@ -10,6 +10,7 @@
 //! This is the one crate that runs CMake and that touches other processes: nearly all the
 //! `unsafe` of NosVibeBOT is here.
 
+mod capture;
 mod discovery;
 mod inject;
 #[cfg(feature = "dev-tools")]
@@ -29,6 +30,9 @@ use anyhow::{Context, Result};
 use nosvibebot_game::GameState;
 use windows::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ};
 
+pub use capture::{
+    RawWindowFrame, WindowPreview, WindowPreviewStatus, capture_window_png, capture_window_rgba, encode_frame_packet, focus_window,
+};
 pub use discovery::scan;
 pub use inject::inject;
 pub use peek::{check_layout, layout_template, probe};

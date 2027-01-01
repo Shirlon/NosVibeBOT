@@ -39,6 +39,20 @@ pub mod client {
         type Params = ();
         type Output = Pong;
     }
+    pub struct SetRender;
+
+    #[derive(Debug, Clone, Copy, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SetRenderParams {
+        pub no_render: bool,
+        pub fps_cap: u16,
+    }
+
+    impl Method for SetRender {
+        const NAME: &'static str = "client.setRender";
+        type Params = SetRenderParams;
+        type Output = ();
+    }
 }
 
 /// The layout of the game client: what the DLL needs to know to read it, from a layout file.

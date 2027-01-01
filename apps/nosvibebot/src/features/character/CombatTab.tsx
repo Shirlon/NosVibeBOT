@@ -232,6 +232,12 @@ export function CombatTab({ character, combat, change }: Props) {
             checked={combat.attackWithCompanions}
             onChange={(attackWithCompanions) => set({ attackWithCompanions })}
           />
+          <Toggle
+            label="Stay at start spot (without route)"
+            hint="When off (Free Roam), the bot fights nearby monsters and walks via A* to the nearest allowed monster on the map instead of snapping back to where you started."
+            checked={combat.stayAtStart ?? false}
+            onChange={(stayAtStart) => set({ stayAtStart })}
+          />
           <div className="numbers">
             <NumberSetting
               label="Search radius around a kill point"

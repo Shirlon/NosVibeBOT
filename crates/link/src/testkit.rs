@@ -5,7 +5,9 @@
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
-use nosvibebot_game::{Bag, BagType, Entity, Gauge, InventoryItem, Item, Map, Monster, Player, PlayerClass, Position, Skill, SkillTarget};
+use nosvibebot_game::{
+    Bag, BagType, Entity, Gauge, InventoryItem, Item, Map, Monster, Npc, Player, PlayerClass, Position, Skill, SkillTarget,
+};
 use serde_json::{Value as Json, json};
 
 use crate::{CallError, CallFailure, ErrorCode, GameLink};
@@ -20,6 +22,7 @@ pub struct World {
     pub player: Player,
     pub map: Map,
     pub monsters: Vec<Monster>,
+    pub npcs: Vec<Npc>,
     pub bags: Vec<Bag>,
     /// Lying on the map.
     pub items: Vec<Item>,
@@ -72,6 +75,26 @@ pub fn monster(id: u32, vnum: u16, x: u16, y: u16) -> Monster {
     }
 }
 
+pub fn npc(id: u32, vnum: u16, name: &str, x: u16, y: u16) -> Npc {
+    Npc {
+        id,
+        vnum,
+        name: name.into(),
+        level: 1,
+        hero_level: 0,
+        race: 0,
+        icon: 0,
+        hp: gauge(100),
+        mp: gauge(100),
+        position: Position { x, y },
+        direction: 0,
+        speed: 0,
+        owner_id: None,
+        is_partner: false,
+        is_pet: false,
+    }
+}
+
 impl FakeGame {
     pub fn new() -> Arc<Self> {
         let player = Player {
@@ -102,6 +125,7 @@ impl FakeGame {
                 player,
                 map,
                 monsters,
+                npcs: Vec::new(),
                 bags,
                 items: Vec::new(),
                 portal_arrivals: 0,
@@ -134,6 +158,7 @@ impl FakeGame {
             "entities.list" => {
                 let mut entities = vec![Entity::Player(world.player.clone())];
                 entities.extend(world.monsters.iter().cloned().map(Entity::Monster));
+                entities.extend(world.npcs.iter().cloned().map(Entity::Npc));
                 entities.extend(world.items.iter().cloned().map(Entity::Item));
                 serde_json::to_value(entities).unwrap()
             }

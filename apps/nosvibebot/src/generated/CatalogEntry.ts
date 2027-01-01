@@ -19,4 +19,16 @@ level?: number,
 /**
  * Monsters only: the game marks it as a boss.
  */
-isBoss?: boolean, };
+isBoss?: boolean, 
+/**
+ * Items only: base price from `Item.dat` (`VNUM <vnum> <price>`).
+ */
+price?: number, 
+/**
+ * Items only: `INDEX` item type.
+ */
+itemType?: number, 
+/**
+ * Items only: `INDEX` item subtype.
+ */
+itemSubtype?: number, };

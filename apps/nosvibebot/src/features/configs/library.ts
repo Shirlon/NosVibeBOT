@@ -46,6 +46,7 @@ export function emptyBody(kind: ConfigKind, map?: { id: number; name: string }):
           selectTarget: true,
           attackWithCompanions: false,
           ignoreBosses: false,
+          stayAtStart: false,
         },
       }
     case 'skills':
@@ -97,9 +98,16 @@ function sorted(value: unknown): unknown {
 
 /** The ids of every config a loadout names. */
 export const idsOf = (loadout: Loadout) =>
-  [loadout.combat, loadout.skills, loadout.items, loadout.drops, loadout.packets, ...loadout.routes, ...(loadout.macros ?? [])].filter(
-    (id): id is string => id !== undefined,
-  )
+  [
+    loadout.combat,
+    loadout.skills,
+    loadout.items,
+    loadout.drops,
+    loadout.packets,
+    ...loadout.routes,
+    ...(loadout.macros ?? []),
+    ...Object.values(loadout.skillsBySp ?? {}),
+  ].filter((id): id is string => id !== undefined)
 
 /**
  * The collection as it is read again, with what was edited here since kept as it is here:

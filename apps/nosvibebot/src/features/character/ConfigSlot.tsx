@@ -39,6 +39,8 @@ interface Props<K extends ConfigKind> {
   source: Source
   /** For routes: the map the character is on. A route config is the route of one map. */
   map?: GameMap
+  /** For skills: the character's current portrait icon (identifies equipped SP / base class). */
+  portraitIcon?: number
   /** Whether the tab has something to show while no config is chosen. */
   optional?: boolean
   /** The tab. `content` is absent only for an `optional` tab without a config. */
@@ -53,7 +55,7 @@ const mapNameOf = (config: OwnedConfig) => (config.kind === 'route' ? (config.co
  * it, and under it the tab that edits it. Editing changes the config itself, for every
  * character that plays it.
  */
-export function ConfigSlot<K extends ConfigKind>({ kind, bot, source, map, optional, children }: Props<K>) {
+export function ConfigSlot<K extends ConfigKind>({ kind, bot, source, map, portraitIcon, optional, children }: Props<K>) {
   const library = useLibrary()
   const loadout = bot.loadout
   if (!loadout || !library.configs) return <p className="muted">{library.error ?? 'Reading the configs…'}</p>
@@ -75,14 +77,31 @@ export function ConfigSlot<K extends ConfigKind>({ kind, bot, source, map, optio
       : loadout[kind as Exclude<ConfigKind, 'route' | 'macro'>]
   const chosen = fitting.find((config) => config.id === chosenId)
 
+  const autoSwitchSkills = loadout.autoSwitchSkills ?? true
+  const spMappedId = kind === 'skills' && portraitIcon !== undefined ? loadout.skillsBySp?.[portraitIcon] : undefined
+
   // Only this slot is changed: what was chosen in another a moment ago stays chosen.
   const choose = (id: string | undefined) =>
     bot.equip((now): Loadout => {
-      if (kind !== 'route') return { ...now, [kind]: id }
-      // A map has one route: the one of this map makes way.
-      const others = now.routes.filter((route) => !fitting.some((config) => config.id === route))
-      return { ...now, routes: id ? [...others, id] : others }
+      if (kind === 'route') {
+        // A map has one route: the one of this map makes way.
+        const others = now.routes.filter((route) => !fitting.some((config) => config.id === route))
+        return { ...now, routes: id ? [...others, id] : others }
+      }
+      if (kind === 'skills' && portraitIcon !== undefined) {
+        const nextMap: Record<number, string> = { ...(now.skillsBySp ?? {}) }
+        if (id) nextMap[portraitIcon] = id
+        else delete nextMap[portraitIcon]
+        return { ...now, skills: id, skillsBySp: nextMap }
+      }
+      return { ...now, [kind]: id }
     })
+
+  const toggleAutoSp = () =>
+    bot.equip((now): Loadout => ({
+      ...now,
+      autoSwitchSkills: !(now.autoSwitchSkills ?? true),
+    }))
   const label = KIND_LABEL[kind].toLowerCase()
   const add = async (suggestion: string, body: ConfigBody, description?: string) => {
     const name = window.prompt(`Name of the new ${label} config`, suggestion)?.trim()
@@ -111,6 +130,20 @@ export function ConfigSlot<K extends ConfigKind>({ kind, bot, source, map, optio
           <Icon name="plus" />
           New
         </button>
+        {kind === 'skills' && (
+          <button
+            className="chip"
+            aria-pressed={autoSwitchSkills}
+            title={
+              spMappedId
+                ? 'Automatically switches Skills config when you change SP (current SP is linked).'
+                : 'Automatically remembers and switches Skills config when you change SP.'
+            }
+            onClick={toggleAutoSp}
+          >
+            {autoSwitchSkills ? 'Auto-SP: On' : 'Auto-SP: Off'}
+          </button>
+        )}
         {chosen && (
           <>
             <button className="chip" onClick={rename}>

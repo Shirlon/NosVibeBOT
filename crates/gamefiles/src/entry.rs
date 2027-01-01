@@ -41,4 +41,16 @@ pub struct CatalogEntry {
     /// Monsters only: the game marks it as a boss.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_boss: bool,
+    /// Items only: base price from `Item.dat` (`VNUM <vnum> <price>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub price: Option<u32>,
+    /// Items only: `INDEX` item type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub item_type: Option<u8>,
+    /// Items only: `INDEX` item subtype.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub item_subtype: Option<u8>,
 }

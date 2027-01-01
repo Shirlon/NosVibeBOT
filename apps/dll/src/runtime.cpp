@@ -46,10 +46,15 @@ struct PacketsReset {
     ~PacketsReset() { packets.reset(); }
 };
 
+struct RenderReset {
+    game::RenderControl& render;
+    ~RenderReset() { render.reset(); }
+};
+
 }  // namespace
 
 Runtime::Runtime() {
-    api::register_client_api(router_);
+    api::register_client_api(router_, render_);
     api::register_layout_api(router_, game_);
     api::register_player_api(router_, game_);
     api::register_map_api(router_, game_);
@@ -84,6 +89,11 @@ void Runtime::serve(ipc::PipeClient& pipe) {
     // Captured packets are sent by a thread of their own, for as long as this connection
     // lives. Declared in this order so that the threads end before the reset happens.
     const PacketsReset reset{packets_};
+    const RenderReset render_reset{render_};
+    struct RenderReset {
+    game::RenderControl& render;
+    ~RenderReset() { render.reset(); }
+    };
     const std::jthread events([&](std::stop_token stop) {
         while (const auto batch = packets_.next_batch(stop)) {
             if (!pipe.write_frame(packets_event(*batch).dump())) return;

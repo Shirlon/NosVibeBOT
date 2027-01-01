@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { commands } from '../../bridge/commands.ts'
 import type { BotStatus, BotView, Loadout } from '../../protocol.ts'
 import { useSubscription } from '../../shared/useSubscription.ts'
@@ -34,10 +34,18 @@ const botKey = (clientId: string, characterId: number | undefined) => ['bot', cl
 export function useBot(character: Character): Bot {
   const clientId = character.client.id
   const characterId = character.client.game?.player.id
+  const portraitIcon = character.client.game?.player.portraitIcon
   const key = botKey(clientId, characterId)
   const enabled = isPlayable(character)
   const queries = useQueryClient()
   const library = useLibrary()
+
+  // When the character equips/changes SP in-game, refresh loadout so auto-switched Skills appear live.
+  useEffect(() => {
+    if (enabled && characterId !== undefined && portraitIcon !== undefined) {
+      void queries.invalidateQueries({ queryKey: botKey(clientId, characterId) })
+    }
+  }, [clientId, characterId, portraitIcon, enabled, queries])
 
   // Asked of this character: what another in the same client plays is not kept as its.
   const { data } = useQuery({
@@ -50,7 +58,12 @@ export function useBot(character: Character): Bot {
   // It is told of the character that was in the game then: not of the next one in the same client.
   const [told, setTold] = useState<{ of: number | undefined; status: BotStatus }>()
   useSubscription(enabled ? { topic: 'bot', clientId } : undefined, (update) => {
-    if (update.type === 'bot') setTold({ of: characterId, status: update.status })
+    if (update.type === 'bot') {
+      setTold({ of: characterId, status: update.status })
+      if (characterId !== undefined) {
+        void queries.invalidateQueries({ queryKey: botKey(clientId, characterId) })
+      }
+    }
   })
   const status = enabled ? (told && told.of === characterId ? told.status : data?.status) : undefined
 

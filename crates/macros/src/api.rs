@@ -31,7 +31,7 @@ use super::{
 };
 use nosvibebot_bot::{
     Directive,
-    rules::{Fight, Situation, distance, may_attack, pick_target},
+    rules::{Fight, Situation, distance, may_attack, pick_target, resolve_token_skill},
 };
 use nosvibebot_gamefiles::{MAX_LEG, MapGrid, Spot};
 use nosvibebot_link::api;
@@ -238,7 +238,7 @@ fn install_flow(lua: &Lua, globals: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
                 return Ok(true);
             };
             let code = super::compile::to_lua_inline(first_char.program.steps());
-            if code.contains("quests.") {
+            if code.contains("quests.") || code.contains("npc_quests") {
                 ctx.ensure_quest_capture();
             }
             let max_retries = retries.unwrap_or(0);
@@ -1223,6 +1223,7 @@ async fn pick_skill(ctx: &Ctx, config: &BotConfig, target: &Monster) -> LuaResul
                 _ => None,
             })
             .collect();
+        let tokens = ctx.link.token_state();
         for rule in config.skills.iter().filter(|rule| rule.enabled && rule.caster.is_none()) {
             let Some(skill) = skills.iter().find(|skill| skill.vnum == rule.vnum && usable(skill)) else { continue };
             let reach = f32::from(skill.range).max(MIN_REACH);
@@ -1232,9 +1233,12 @@ async fn pick_skill(ctx: &Ctx, config: &BotConfig, target: &Monster) -> LuaResul
                 companions: &companions,
                 since_last_use: None,
                 fight: Some(Fight { enemies_in_reach, target_hp: target.hp.percent }),
+                tokens,
             };
-            if situation.allows(&rule.conditions, rule.matching) {
-                return Ok(Some(skill.clone()));
+            if situation.allows(&rule.conditions, rule.matching)
+                && let Some(resolved) = resolve_token_skill(&rule.conditions, skill, &skills, tokens)
+            {
+                return Ok(Some(resolved.clone()));
             }
         }
         return Ok(None);
@@ -1292,19 +1296,16 @@ struct AreaOptions {
 }
 
 /// Fights the monsters around until none is left. Answers how many it killed.
+/// When `options.radius` is explicitly `<= 0`, roams the whole map using A* pathfinding
+/// (`walk_until`) to hunt matching monsters and picks up nearby quest drops after each kill.
 async fn kill_all(ctx: &Ctx, options: AreaOptions) -> LuaResult<u32> {
     let config = ctx.host.bot_config(&ctx.client_id);
-    let radius = options.radius.unwrap_or_else(|| f64::from(config.combat.radius)) as f32;
+    let whole_map = options.radius.is_some_and(|r| r <= 0.0);
+    let radius = if whole_map { f32::INFINITY } else { options.radius.unwrap_or_else(|| f64::from(config.combat.radius)) as f32 };
     let anchor = ctx.player().await?.position;
     let deadline = deadline(options.timeout)?;
     let listed = !matches!(options.vnum, OneOrMany::None);
-    let wanted = |monster: &Monster| {
-        let kind = match listed {
-            true => options.vnum.admits(u32::from(monster.vnum)),
-            false => may_attack(&config.combat, monster),
-        };
-        kind && monster.hp.percent > 0 && distance(monster.position, anchor) <= radius
-    };
+    let mut unreachable: HashSet<u32> = HashSet::new();
     let (mut killed, mut clear_since) = (0, None::<Instant>);
     loop {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -1314,7 +1315,17 @@ async fn kill_all(ctx: &Ctx, options: AreaOptions) -> LuaResult<u32> {
         let around: Vec<&Monster> = entities
             .iter()
             .filter_map(|entity| match entity {
-                Entity::Monster(monster) if wanted(monster) => Some(monster),
+                Entity::Monster(monster)
+                    if monster.hp.percent > 0
+                        && !unreachable.contains(&monster.id)
+                        && (whole_map || distance(monster.position, anchor) <= radius)
+                        && match listed {
+                            true => options.vnum.admits(u32::from(monster.vnum)),
+                            false => may_attack(&config.combat, monster),
+                        } =>
+                {
+                    Some(monster)
+                }
                 _ => None,
             })
             .collect();
@@ -1328,10 +1339,45 @@ async fn kill_all(ctx: &Ctx, options: AreaOptions) -> LuaResult<u32> {
             continue;
         };
         clear_since = None;
-        let key = EntityKey { kind: EntityType::Monster, id: target.id };
+        let (target_id, target_pos) = (target.id, target.position);
+        if whole_map && distance(here, target_pos) > 4.0 {
+            let walk_budget =
+                deadline.map_or(Duration::from_secs(15), |d| d.saturating_duration_since(Instant::now()).min(Duration::from_secs(15)));
+            match walk_until(ctx, target_pos, 2.5, walk_budget).await? {
+                Walked::MapChanged => return Ok(killed),
+                Walked::Failed => {
+                    unreachable.insert(target_id);
+                    continue;
+                }
+                Walked::Arrived => {}
+            }
+        }
+        let key = EntityKey { kind: EntityType::Monster, id: target_id };
         let left = deadline.map_or(KILL_TIMEOUT, |deadline| deadline.saturating_duration_since(Instant::now()).min(KILL_TIMEOUT));
         if kill(ctx, key, left).await? {
             killed += 1;
+            if whole_map {
+                // Grab nearby quest drops right after each kill so hunt-and-collect desert quests don't leave drops behind.
+                let me = ctx.player().await?.id;
+                let now_pos = ctx.player().await?.position;
+                let quest_drops: Vec<u32> = ctx
+                    .entities()
+                    .await?
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        Entity::Item(it)
+                            if it.is_quest_item && it.owner_id.is_none_or(|o| o == me) && distance(now_pos, it.position) <= 6.0 =>
+                        {
+                            Some(it.id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for drop_id in quest_drops {
+                    let drop_until = Some(Instant::now() + Duration::from_secs(4));
+                    let _ = pick_up(ctx, drop_id, drop_until).await?;
+                }
+            }
         }
     }
 }
@@ -2046,6 +2092,39 @@ async fn pull_levers_in_room(ctx: &Ctx) -> LuaResult<u32> {
     Ok(pulled)
 }
 
+/// RAII guard that temporarily disables any monster whitelist/ignore-bosses filter while inside
+/// a Time-Space so the character clears all hostile TS rooms even if its farming Combat config
+/// targets monsters from another map.
+struct TsCombatGuard {
+    ctx: Arc<Ctx>,
+}
+
+impl TsCombatGuard {
+    fn enter(ctx: &Arc<Ctx>) -> Self {
+        let mut ts_cfg = ctx.host.bot_config(&ctx.client_id);
+        ts_cfg.combat.filter = nosvibebot_configs::bot::MonsterFilter::Blacklist;
+        ts_cfg.combat.monsters.clear();
+        ts_cfg.combat.ignore_bosses = false;
+        ts_cfg.combat.radius = ts_cfg.combat.radius.max(32);
+        ts_cfg.combat.stay_at_start = false;
+        *ctx.ts_combat_override.lock().unwrap() = Some(ts_cfg.clone());
+        ctx.host.override_bot(&ctx.client_id, Some(ts_cfg));
+        Self { ctx: ctx.clone() }
+    }
+}
+
+impl Drop for TsCombatGuard {
+    fn drop(&mut self) {
+        *self.ctx.ts_combat_override.lock().unwrap() = None;
+        let restored = self.ctx.run.as_ref().and_then(|r| r.bot_configs.get(&self.ctx.client_id).cloned());
+        self.ctx.host.override_bot(&self.ctx.client_id, restored);
+    }
+}
+
+async fn has_living_ts_monsters(ctx: &Ctx) -> LuaResult<bool> {
+    Ok(ctx.entities().await?.iter().any(|e| matches!(e, Entity::Monster(m) if m.hp.percent > 0)))
+}
+
 async fn fight_burst(ctx: &Ctx, clear_secs: f64, max_secs: f64) -> LuaResult<bool> {
     let until = Instant::now() + seconds_of(max_secs);
     let clear = seconds_of(clear_secs);
@@ -2105,9 +2184,7 @@ async fn loot_ts_room(ctx: &Ctx, req_item: Option<u32>, deadline: Instant) -> Lu
                 if is_required {
                     return true;
                 }
-                drops
-                    .as_ref()
-                    .is_some_and(|d| d.wants(u32::from(it.vnum)) && distance(here, it.position) <= f32::from(d.radius.max(24)))
+                drops.as_ref().is_some_and(|d| d.wants(u32::from(it.vnum)) && distance(here, it.position) <= f32::from(d.radius.max(24)))
             })
             .min_by(|a, b| {
                 let a_req = req_item.is_some_and(|v| u32::from(a.vnum) == v) || a.is_quest_item;
@@ -2202,6 +2279,53 @@ struct InteractObjectOptions {
     radius: Option<f64>,
 }
 
+#[derive(Default, Deserialize)]
+struct NpcQuestsOptions {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    max_quests: Option<u8>,
+}
+
+/// Parses an incoming `npc_req 2 <npc_id> <dialog_id>` packet matching `npc_id`.
+fn parse_npc_req_dialog(text: &str, npc_id: u32) -> Option<u32> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.as_slice() {
+        ["npc_req", "2", id, dialog, ..] if id.parse::<u32>().ok() == Some(npc_id) => dialog.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Drains incoming server packets for up to `wait`, auto-confirming any Yes/No quest prompt
+/// (`dlgi` / `dlg` / `qna` / `qnamli`) and reporting whether a `qstlist` / `qsti` / `qr` arrived.
+async fn drain_quest_reply(ctx: &Ctx, listener: &mut super::PacketListener, wait: Duration) -> LuaResult<bool> {
+    let until = Instant::now() + wait;
+    let mut saw_quest_update = false;
+    loop {
+        let rem = until.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Ok(saw_quest_update);
+        }
+        let next = tokio::time::timeout(rem, listener.recv()).await;
+        ctx.guard.waited();
+        match next {
+            Err(_) => return Ok(saw_quest_update),
+            Ok(Ok(pkt)) if pkt.direction == PacketDirection::Received && !pkt.injected => {
+                let header = pkt.text.split_whitespace().next().unwrap_or("");
+                if matches!(header, "qstlist" | "qsti" | "qr") {
+                    saw_quest_update = true;
+                } else if let Some(ans) = extract_prompt_answer(&pkt.text, true)
+                    && !ans.is_empty()
+                {
+                    let _ = send(ctx, ans).await?;
+                }
+            }
+            Ok(Ok(_) | Err(RecvError::Lagged(_))) => continue,
+            Ok(Err(RecvError::Closed)) => return Err(runtime("the client is gone")),
+        }
+    }
+}
+
 async fn interact_progress(ctx: &Ctx, label: &str, trigger_packets: &[String]) -> LuaResult<bool> {
     ctx.sleep(LEVER_SETTLE).await;
     let me = ctx.player().await?.id;
@@ -2291,6 +2415,148 @@ fn install_dialogs(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
             ctx.log(LogLevel::Info, format!("Sent NPC action '{packet}' to {} (#{npc_vnum})", npc.name));
         }
         Ok(ok)
+    })?;
+    add(lua, &dialogs, "npc_quests", ctx, |lua, ctx, (npc_vnum, options): (u32, Option<Table>)| async move {
+        ctx.require(Permission::Packets)?;
+        ctx.ensure_quest_capture();
+        let opts: NpcQuestsOptions = match options {
+            Some(table) => lua.from_value(Value::Table(table)).map_err(|e| runtime(format!("dialogs.npc_quests(): {e}")))?,
+            None => NpcQuestsOptions::default(),
+        };
+        let mode = opts.mode.as_deref().unwrap_or("both");
+        let do_turn_in = !mode.eq_ignore_ascii_case("accept_only");
+        let do_accept = !mode.eq_ignore_ascii_case("turn_in_only");
+        let max_quests = usize::from(opts.max_quests.unwrap_or(5).max(1));
+
+        let wait_until = Instant::now() + MAP_ENTITY_WAIT;
+        let found = loop {
+            let here = ctx.player().await?.position;
+            let best = ctx
+                .entities()
+                .await?
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entity::Npc(n) if u32::from(n.vnum) == npc_vnum => Some((distance(here, n.position), n)),
+                    _ => None,
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, n)| n);
+            if best.is_some() || Instant::now() >= wait_until {
+                break best;
+            }
+            ctx.sleep(POLL).await;
+        };
+        let Some(npc) = found else {
+            ctx.log(LogLevel::Warn, format!("dialogs.npc_quests(): no NPC with vnum {npc_vnum} on this map"));
+            return Ok(false);
+        };
+        let here = ctx.player().await?.position;
+        if distance(here, npc.position) > 3.0 && walk_until(&ctx, npc.position, 2.5, WALK_TIMEOUT).await? == Walked::MapChanged {
+            return Ok(false);
+        }
+
+        let mut listener = ctx.packets.listen(ctx.host.clone());
+        let _ = send(&ctx, &format!("ncif 2 {}", npc.id)).await?;
+        ctx.sleep(Duration::from_millis(100)).await;
+        let _ = send(&ctx, &format!("npc_req 2 {}", npc.id)).await?;
+
+        // Wait for `npc_req 2 <npc_id> <dialog_id>` (accepting both raw and re-injected packets
+        // so this works seamlessly whether `dialogs.skip(true)` is active or not).
+        let dialog_until = Instant::now() + Duration::from_millis(2500);
+        let mut dialog_id = None;
+        loop {
+            let rem = dialog_until.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let next = tokio::time::timeout(rem, listener.recv()).await;
+            ctx.guard.waited();
+            match next {
+                Err(_) => break,
+                Ok(Ok(pkt)) if pkt.direction == PacketDirection::Received => {
+                    if let Some(id) = parse_npc_req_dialog(&pkt.text, npc.id) {
+                        dialog_id = Some(id);
+                        break;
+                    }
+                }
+                Ok(Ok(_) | Err(RecvError::Lagged(_))) => continue,
+                Ok(Err(RecvError::Closed)) => return Err(runtime("the client is gone")),
+            }
+        }
+        let Some(dialog_id) = dialog_id else {
+            ctx.log(LogLevel::Warn, format!("dialogs.npc_quests(): {} (#{npc_vnum}) did not reply with an npc_req dialog", npc.name));
+            return Ok(false);
+        };
+
+        let (accept_ids, turnin_ids) = ctx.host.dialog_quest_actions(&ctx.client_id, dialog_id).await;
+        ctx.guard.waited();
+
+        let mut turned_in = 0u32;
+        let mut accepted = 0u32;
+
+        if do_turn_in {
+            // Claim any already-completed quest rewards first so slots free up before turn-ins.
+            let ready_slots: Vec<u32> = ctx.packets.quests.lock().unwrap().claimable_slots(0).into_iter().map(|(s, _)| s).collect();
+            for slot in ready_slots {
+                if send(&ctx, &format!("qt 4 {slot}")).await? {
+                    let _ = drain_quest_reply(&ctx, &mut listener, Duration::from_millis(260)).await?;
+                }
+            }
+
+            let seen_list = ctx.packets.quests.lock().unwrap().has_seen_list();
+            for &qid in &turnin_ids {
+                if seen_list && !ctx.packets.quests.lock().unwrap().has(qid) {
+                    continue;
+                }
+                let pkt = format!("n_run 200 {qid} 2 {}", npc.id);
+                if send(&ctx, &pkt).await? {
+                    if drain_quest_reply(&ctx, &mut listener, Duration::from_millis(260)).await? {
+                        turned_in += 1;
+                    }
+                    let claimable: Vec<u32> = ctx.packets.quests.lock().unwrap().claimable_slots(0).into_iter().map(|(s, _)| s).collect();
+                    for slot in claimable {
+                        if send(&ctx, &format!("qt 4 {slot}")).await? {
+                            let _ = drain_quest_reply(&ctx, &mut listener, Duration::from_millis(260)).await?;
+                        }
+                    }
+                }
+            }
+        }
+
+        if do_accept {
+            for &qid in &accept_ids {
+                let (sec_count, already_have, already_done) = {
+                    let q = ctx.packets.quests.lock().unwrap();
+                    (q.secondary_count(), q.has(qid), q.is_completed(qid))
+                };
+                if sec_count >= max_quests {
+                    break;
+                }
+                if already_have || already_done {
+                    continue;
+                }
+                let pkt = format!("n_run 3006 {qid} 2 {}", npc.id);
+                if send(&ctx, &pkt).await? {
+                    let _ = drain_quest_reply(&ctx, &mut listener, Duration::from_millis(260)).await?;
+                    if ctx.packets.quests.lock().unwrap().has(qid) {
+                        accepted += 1;
+                    }
+                }
+            }
+        }
+
+        let (total_active, sec_active) = {
+            let q = ctx.packets.quests.lock().unwrap();
+            (q.active_count(), q.secondary_count())
+        };
+        ctx.log(
+            LogLevel::Info,
+            format!(
+                "NPC {} (#{npc_vnum}, dialog {dialog_id}): turned in {turned_in}, accepted {accepted} (active: {total_active}, side: {sec_active}/{max_quests})",
+                npc.name
+            ),
+        );
+        Ok(true)
     })?;
     add(lua, &dialogs, "answer_prompt", ctx, |lua, ctx, options: Option<Table>| async move {
         ctx.require(Permission::Packets)?;
@@ -2507,10 +2773,18 @@ fn install_timespace(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
         let deadline = Instant::now() + seconds_option(opts.timeout, Duration::from_secs(900));
 
         ctx.score.lock().unwrap().take();
+        ctx.packets.timespace.lock().unwrap().clear_score();
+        let _combat_guard = TsCombatGuard::enter(&ctx);
         let mut listener = ctx.packets.listen(ctx.host.clone());
-        let mut rooms: std::collections::HashMap<(i32, i32), i32> = std::collections::HashMap::new();
-        let mut current_room: Option<(i32, i32)> = None;
+        // Seed room grid from passive TimeSpaceTracker so `already inside` starts still know the layout.
+        let (mut rooms, mut current_room) = {
+            let tracked = ctx.packets.timespace.lock().unwrap();
+            (tracked.rooms.clone(), tracked.current_room)
+        };
         let mut got_score = false;
+
+        // ALWAYS arm `#rstart` auto-accept, even when starting `already inside`!
+        start_time_space(&ctx, true, None).await?;
 
         let drain = |listener: &mut super::PacketListener,
                      rooms: &mut std::collections::HashMap<(i32, i32), i32>,
@@ -2568,6 +2842,8 @@ fn install_timespace(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
             ctx.sleep(Duration::from_millis(600)).await;
             drain(&mut listener, &mut rooms, &mut current_room, &mut got_score);
             ctx.log(LogLevel::Info, format!("Entered Time-Space ({} rooms mapped, start={current_room:?})", rooms.len()));
+        } else {
+            ctx.log(LogLevel::Info, format!("Resuming Time-Space already inside ({} rooms known, current={current_room:?})", rooms.len()));
         }
 
         let mut visited: HashSet<(i32, i32)> = HashSet::new();
@@ -2583,14 +2859,14 @@ fn install_timespace(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
                 ctx.log(LogLevel::Warn, "Died inside Time-Space — aborting".into());
                 return Ok(false);
             }
-            // Wait briefly for room monsters/portals to appear.
-            let spawn_end = Instant::now() + Duration::from_secs(2);
+            // Wait briefly for room monsters/portals to appear (waves can spawn 1.5-2.5s after entering).
+            let spawn_end = Instant::now() + Duration::from_millis(2500);
             while Instant::now() < spawn_end {
                 drain(&mut listener, &mut rooms, &mut current_room, &mut got_score);
                 if got_score {
                     break;
                 }
-                let has_mob = ctx.entities().await?.iter().any(|e| matches!(e, Entity::Monster(_)));
+                let has_mob = has_living_ts_monsters(&ctx).await?;
                 let has_portal = ctx.map().await.is_ok_and(|m| !m.portals.is_empty());
                 if has_mob && has_portal {
                     break;
@@ -2621,8 +2897,10 @@ fn install_timespace(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
                     return Ok(false);
                 }
                 let map = ctx.map().await?;
-                let locked = map.portals.iter().any(|p| p.portal_type == 1);
-                let has_enemies = !enemies(&ctx, Some(40.0)).await?.is_empty();
+                // Back-portals to previous rooms often stay permanently locked (type 1) even after
+                // clearing a room, so a room is locked only when ALL portals are still locked.
+                let locked = !map.portals.is_empty() && map.portals.iter().all(|p| matches!(p.portal_type, 1 | 5));
+                let has_enemies = has_living_ts_monsters(&ctx).await?;
                 let need_item = match req_item {
                     Some(vnum) => inventory_vnum_count(&ctx, vnum).await? < req_count,
                     None => false,
@@ -2632,7 +2910,7 @@ fn install_timespace(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
                     break;
                 }
                 if has_enemies {
-                    let _ = fight_burst(&ctx, 1.5, 18.0).await?;
+                    let _ = fight_burst(&ctx, 1.5, 22.0).await?;
                     let _ = pull_levers_in_room(&ctx).await?;
                 } else {
                     // Survive/timer room or delayed wave: wait briefly for portals to unlock or mobs to spawn.
@@ -2653,7 +2931,7 @@ fn install_timespace(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
 
             // Pick the next open portal using `rsfn`/`rsfp` room graph + wall direction.
             let map = ctx.map().await?;
-            let open_portals: Vec<Portal> = map.portals.iter().filter(|p| p.portal_type != 1).cloned().collect();
+            let open_portals: Vec<Portal> = map.portals.iter().filter(|p| !matches!(p.portal_type, 1 | 5)).cloned().collect();
             if open_portals.is_empty() {
                 ctx.sleep(Duration::from_millis(500)).await;
                 continue;
@@ -2695,7 +2973,14 @@ fn install_timespace(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
                     .or_else(|| annotated.first())
                     .map(|(p, d, _)| (p.clone(), *d))
             } else {
-                open_portals.first().map(|p| (p.clone(), portal_wall_dir(p.position, map.width, map.height)))
+                // Even if `rsfn`/`rsfp` wasn't observed yet, avoid immediately backtracking through the entry wall.
+                let rev = last_dir.map(|(dx, dy)| (-dx, -dy));
+                open_portals
+                    .iter()
+                    .find(|p| matches!(p.portal_type, 3 | 4))
+                    .or_else(|| open_portals.iter().find(|p| Some(portal_wall_dir(p.position, map.width, map.height)) != rev))
+                    .or_else(|| open_portals.first())
+                    .map(|p| (p.clone(), portal_wall_dir(p.position, map.width, map.height)))
             };
 
             let Some((portal, dir)) = chosen else {
@@ -2758,6 +3043,14 @@ fn install_quests(lua: &Lua, api: &Table, ctx: &Arc<Ctx>) -> LuaResult<()> {
     add_sync(lua, &quests, "completed", ctx, |_, ctx, quest_id: Option<u32>| {
         ctx.ensure_quest_capture();
         Ok(ctx.packets.quests.lock().unwrap().is_completed(quest_id.unwrap_or(0)))
+    })?;
+    add_sync(lua, &quests, "count", ctx, |_, ctx, ()| {
+        ctx.ensure_quest_capture();
+        Ok(ctx.packets.quests.lock().unwrap().active_count() as u32)
+    })?;
+    add_sync(lua, &quests, "secondary_count", ctx, |_, ctx, ()| {
+        ctx.ensure_quest_capture();
+        Ok(ctx.packets.quests.lock().unwrap().secondary_count() as u32)
     })?;
     add(lua, &quests, "claim_reward", ctx, |lua, ctx, options: Option<Table>| async move {
         ctx.require(Permission::Packets)?;

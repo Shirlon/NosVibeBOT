@@ -1,4 +1,5 @@
 import { type CSSProperties, type PointerEvent, type ReactNode, useEffect, useState } from 'react'
+import { commands } from '../bridge/commands.ts'
 import { useAbout } from '../shared/about.ts'
 import { Icon } from '@nosvibebot/ui'
 import { hrefOf } from '../shared/router.ts'
@@ -140,6 +141,24 @@ export function Shell({ page, context, children }: Props) {
         </div>
 
         <nav className="nav">
+          <div className="nav-group">
+            <div className="nav-item">
+              <a
+                href="#cctv"
+                title="Open CCTV live window grid popup"
+                onClick={(e) => {
+                  e.preventDefault()
+                  void commands.openCctvWindow()
+                }}
+              >
+                <Icon name="monitor" />
+                <span className="label">CCTV</span>
+                <span className="nav-count" data-empty={context.characters.length === 0 || undefined}>
+                  {context.characters.length}
+                </span>
+              </a>
+            </div>
+          </div>
           {groupsOf(PAGES).map((group, i) => (
             <div key={group.heading ?? i} className="nav-group">
               {group.heading && <div className="nav-heading">{group.heading}</div>}

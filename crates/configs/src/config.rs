@@ -8,6 +8,8 @@
 //!
 //! The UI's TypeScript types are made from these (`pnpm gen:types`).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -151,7 +153,7 @@ fn format() -> u32 {
 
 /// The configs a character plays, by their ids. A kind without a config is played as an
 /// empty one: nothing is cast, nothing is used, nothing is picked up, every monster is fought.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(default)]
 pub struct Loadout {
@@ -176,6 +178,36 @@ pub struct Loadout {
     /// a point of a route.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub macros: Vec<String>,
+    /// Remembered Skills config per SP (or unmorphed class), keyed by `Player::portrait_icon`.
+    #[serde(default, rename = "skillsBySp", skip_serializing_if = "HashMap::is_empty")]
+    pub skills_by_sp: HashMap<u16, String>,
+    /// Automatically switch `skills` to the remembered config in `skills_by_sp` when SP changes.
+    #[serde(default = "default_true", rename = "autoSwitchSkills", skip_serializing_if = "is_true")]
+    pub auto_switch_skills: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for Loadout {
+    fn default() -> Self {
+        Self {
+            combat: None,
+            skills: None,
+            items: None,
+            drops: None,
+            packets: None,
+            routes: Vec::new(),
+            macros: Vec::new(),
+            skills_by_sp: HashMap::new(),
+            auto_switch_skills: true,
+        }
+    }
 }
 
 impl Loadout {
@@ -186,6 +218,7 @@ impl Loadout {
             .flatten()
             .chain(&self.routes)
             .chain(&self.macros)
+            .chain(self.skills_by_sp.values())
             .map(String::as_str)
     }
 

@@ -164,6 +164,8 @@ export const commands = {
   discord: () => ask<DiscordView>('discord'),
   openDiscord: () => ask<void>('open_discord'),
   setMinimizeToTray: (on: boolean) => ask<SettingsView>('set_minimize_to_tray', { on }),
+  setBotHotkey: (hotkey: string | undefined, allClients: boolean) =>
+    ask<SettingsView>('set_bot_hotkey', { hotkey: hotkey ?? null, allClients }),
   setAnonymousNames: (on: boolean) => ask<SettingsView>('set_anonymous_names', { on }),
   shuffleNames: () => ask<SettingsView>('shuffle_names'),
   /** The names chosen for characters, by character id; an empty one is no choice. */
@@ -176,4 +178,15 @@ export const commands = {
   checkForUpdates: () => ask<UpdatesView>('check_for_updates'),
   /** Installs the update that is downloaded: NosVibeBOT closes and starts again in the new version. */
   applyUpdate: () => ask<void>('apply_update'),
+
+  // ---- CCTV ----------------------
+  openCctvWindow: () => ask<void>('open_cctv_window'),
+  setCctvAlwaysOnTop: (on: boolean) => ask<void>('set_cctv_always_on_top', { on }),
+  captureClientPreview: (clientId: string, maxWidth = 480) =>
+    ask<{ status: 'ok' | 'minimized' | 'not_found'; width: number; height: number; dataUrl: string | null }>('capture_client_preview', {
+      clientId,
+      maxWidth,
+    }),
+  captureClientFrame: (clientId: string, maxWidth = 480) => ask<ArrayBuffer>('capture_client_frame', { clientId, maxWidth }),
+  focusClientWindow: (clientId: string) => ask<void>('focus_client_window', { clientId }),
 }

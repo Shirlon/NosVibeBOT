@@ -38,6 +38,12 @@ pub struct ItemKind {
     pub name: String,
     /// Its icon in the icon archive, as the inventory shows it.
     pub icon: u16,
+    /// The base price from `Item.dat`'s `VNUM <vnum> <price>` row (exact NPC sell price for `Etc` sell items such as fish).
+    pub price: u32,
+    /// `INDEX` item type (column 2).
+    pub item_type: u8,
+    /// `INDEX` item subtype (column 3).
+    pub item_subtype: u8,
 }
 
 /// A kind of skill.
@@ -216,14 +222,19 @@ fn items(rows: &[Vec<u8>], names: &HashMap<String, String>) -> Vec<ItemKind> {
         let Some(&tag) = tokens.first() else { continue };
         if tag == "VNUM" {
             let Some(vnum) = number(&tokens, 1).and_then(|vnum| u32::try_from(vnum).ok()) else { continue };
-            items.push(ItemKind { vnum, name: String::new(), icon: 0 });
+            let price = number(&tokens, 2).and_then(|price| u32::try_from(price).ok()).unwrap_or(0);
+            items.push(ItemKind { vnum, name: String::new(), icon: 0, price, item_type: 0, item_subtype: 0 });
             continue;
         }
         let Some(item) = items.last_mut() else { continue };
         match tag {
             "NAME" => item.name = tokens.get(1).map(|key| name_of(names, key)).unwrap_or_default(),
             // Inventory tab, type, subtype, equipment slot, icon, morph.
-            "INDEX" => item.icon = number(&tokens, 5).and_then(|icon| u16::try_from(icon).ok()).unwrap_or(0),
+            "INDEX" => {
+                item.item_type = number(&tokens, 2).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+                item.item_subtype = number(&tokens, 3).and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+                item.icon = number(&tokens, 5).and_then(|icon| u16::try_from(icon).ok()).unwrap_or(0);
+            }
             _ => {}
         }
     }
@@ -269,7 +280,7 @@ mod tests {
         assert_eq!(monsters[1].name, "zts9e");
 
         let items = items(&rows("\tVNUM\t1\t70\n\tNAME\tzts3e\n\tINDEX\t0\t0\t0\t0\t17\t0\n\tLINEDESC\t1\nzts4e\n\tEND"), &names);
-        assert_eq!(items, [ItemKind { vnum: 1, name: "Wooden Stick".into(), icon: 17 }]);
+        assert_eq!(items, [ItemKind { vnum: 1, name: "Wooden Stick".into(), icon: 17, price: 70, item_type: 0, item_subtype: 0 }]);
 
         let skills =
             skills(&rows("\tVNUM\t1\n\tNAME\tzts1e\n\tEFFECT\t5001\t0\t14\n#===\n\tVNUM\t6\n\tNAME\tzts9e\n\tEFFECT\t-1\t0"), &names);
@@ -278,7 +289,7 @@ mod tests {
 
     #[test]
     fn ranks_closer_matches_first() {
-        let item = |vnum, name: &str| ItemKind { vnum, name: name.into(), icon: 0 };
+        let item = |vnum, name: &str| ItemKind { vnum, name: name.into(), icon: 0, price: 0, item_type: 0, item_subtype: 0 };
         let catalog = Catalog {
             items: vec![item(1, "Big Wooden Stick"), item(2, "Wooden Stick"), item(3, "Stick"), item(40, "Axe")],
             ..Catalog::default()

@@ -31,6 +31,21 @@ impl Runtime {
         })
     }
 
+    /// The global hotkey string and scope for toggling the main bot.
+    pub fn bot_hotkey(&self) -> (Option<String>, bool) {
+        let settings = self.settings.lock().unwrap();
+        (settings.bot_hotkey.clone(), settings.bot_hotkey_all)
+    }
+
+    pub fn set_bot_hotkey(&self, hotkey: Option<String>, all_clients: bool) -> Result<SettingsView, String> {
+        let normalized = hotkey.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        self.change_settings(|settings| {
+            settings.bot_hotkey = normalized;
+            settings.bot_hotkey_all = all_clients;
+            Ok(())
+        })
+    }
+
     /// Turns the other names on or off. The first time they are turned on, they get a seed
     /// of their own.
     pub fn set_anonymous_names(&self, on: bool) -> Result<SettingsView, String> {

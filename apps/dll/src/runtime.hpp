@@ -16,6 +16,7 @@
 #include "game/actions.hpp"
 #include "game/client.hpp"
 #include "game/packets.hpp"
+#include "game/render.hpp"
 
 namespace nosvibebot {
 
@@ -54,6 +55,7 @@ private:
     game::GameClient game_;
     game::PacketHub packets_{game_};
     game::Actions actions_{game_};
+    game::RenderControl render_;
     api::Router router_;
 
     diag::Watchdog watchdog_;

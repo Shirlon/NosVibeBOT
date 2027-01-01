@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod hotkey;
 mod images;
 mod tray;
 mod win32;
@@ -126,6 +127,13 @@ fn window(runtime: &tokio::runtime::Runtime, log: Arc<nosvibebot_runtime::log::L
                 app_handle.exit(1);
             });
 
+            let hotkeys = hotkey::HotkeyManager::start(runtime.clone(), handle.clone());
+            if let (Some(spec), _) = runtime.bot_hotkey()
+                && let Err(e) = hotkeys.apply(Some(&spec))
+            {
+                tracing::warn!("could not restore saved bot hotkey '{spec}': {e}");
+            }
+            app.manage(hotkeys);
             app.manage(runtime);
             tray::show(app.handle())?;
             Ok(())

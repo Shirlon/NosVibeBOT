@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "What the window of NosVibeBOT may ask of the app around it: its own UI, and nothing shown from elsewhere.",
   "windows": [
-    "main"
+    "main",
+    "cctv"
   ],
   "permissions": [
     "core:default",
@@ -43,6 +44,7 @@
     "allow-discord",
     "allow-open-discord",
     "allow-set-minimize-to-tray",
+    "allow-set-bot-hotkey",
     "allow-set-anonymous-names",
     "allow-shuffle-names",
     "allow-choose-names",
@@ -57,6 +59,11 @@
     "allow-tool-page",
     "allow-open-tool-window",
     "allow-subscribe",
-    "allow-unsubscribe"
+    "allow-unsubscribe",
+    "allow-open-cctv-window",
+    "allow-set-cctv-always-on-top",
+    "allow-capture-client-preview",
+    "allow-capture-client-frame",
+    "allow-focus-client-window"
   ]
 }

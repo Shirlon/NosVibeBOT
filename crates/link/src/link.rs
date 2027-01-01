@@ -1,6 +1,7 @@
 //! What the bot and the macros need of a game client: a way to call its DLL.
 
 use futures_util::future::BoxFuture;
+use nosvibebot_game::TokenState;
 use serde_json::Value;
 
 use crate::{CallFailure, Session, api::Method};
@@ -8,11 +9,20 @@ use crate::{CallFailure, Session, api::Method};
 /// A way to call the DLL of one game client: its [`Session`], or a fake one in tests.
 pub trait GameLink: Send + Sync {
     fn call_raw(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<Value, CallFailure>>;
+
+    /// Live specialist token state tracked from packets (`ftpt 8` / `bf 1`), if known.
+    fn token_state(&self) -> TokenState {
+        TokenState::default()
+    }
 }
 
 impl GameLink for Session {
     fn call_raw(&self, method: &'static str, params: Value) -> BoxFuture<'_, Result<Value, CallFailure>> {
         Box::pin(Session::call_raw(self, method, params))
+    }
+
+    fn token_state(&self) -> TokenState {
+        Session::token_state(self)
     }
 }
 

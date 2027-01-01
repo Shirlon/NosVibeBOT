@@ -13,6 +13,9 @@ use crate::views::{BotView, Update};
 /// The bot, as the one that has the client drop packets: what it answers in the game's
 /// place (the question of an Amulet of Return). Not shown to the player.
 const BOT: Owner = Owner::new("bot");
+/// Captures packets whenever the character's loadout uses SP token conditions so live
+/// `ftpt 8` / `bf 1` state is already warm before the user presses Start Bot.
+const BOT_TOKENS: Owner = Owner::new("bot-tokens");
 
 impl Runtime {
     /// The bot of the character a client is logged in with: the configs it plays and what
@@ -99,6 +102,9 @@ impl Runtime {
         if told.is_ok() {
             last_told.insert(client_id.to_owned(), LoadoutRules { session: Arc::downgrade(&session), character_id: character, rules });
         }
+        // Keep `ftpt 8` / `bf 1` token tracking warm whenever the character's loadout has token conditions.
+        let wants_tokens = self.bots.own_config(client_id).is_some_and(|cfg| cfg.uses_tokens());
+        let _ = session.capture_packets(&BOT_TOKENS, wants_tokens).await;
         // The client list says which packets are dropped.
         self.publish(&mut self.state.lock().unwrap());
         told
@@ -137,6 +143,13 @@ impl Runtime {
                 Box::pin(async move { block_packets(session, &BOT, rules).await })
             })
         };
+        let wants_tokens = self.bots.own_config(client_id).is_some_and(|cfg| cfg.uses_tokens());
+        if wants_tokens {
+            let s = session.clone();
+            tokio::spawn(async move {
+                let _ = s.capture_packets(&BOT_TOKENS, true).await;
+            });
+        }
         self.bots.start(client_id, character_of(&session)?, session, files, Hooks { macros, blocker }, report)?;
         self.publish(&mut self.state.lock().unwrap());
         Ok(())
@@ -166,5 +179,73 @@ impl Runtime {
     fn report_bot(&self, client_id: &str, status: BotStatus) {
         self.tools.bot(client_id, &status);
         self.announce(Some(client_id), Update::Bot { status });
+    }
+
+    pub fn own_bot_config(&self, client_id: &str) -> Option<nosvibebot_configs::bot::BotConfig> {
+        self.look_at_bot(client_id);
+        self.bots.own_config(client_id)
+    }
+
+    /// Toggles the main bot from a global hotkey press.
+    /// When `all_clients` is false, prioritizes the client matching `foreground_pid`, otherwise
+    /// stops any running bot(s) or starts the first connected in-game client.
+    pub async fn toggle_bot_hotkey(self: &Arc<Self>, foreground_pid: Option<u32>, all_clients: bool) -> Result<String> {
+        let connected: Vec<(String, u32, bool)> = {
+            let state = self.state.lock().unwrap();
+            state
+                .clients
+                .iter()
+                .filter_map(|client| {
+                    let session = self.sessions.get(client.pid)?;
+                    let _ = session.game()?;
+                    let id = client.id();
+                    let running = self.bots.is_running(&id);
+                    Some((id, client.pid, running))
+                })
+                .collect()
+        };
+        if connected.is_empty() {
+            return Ok("no connected in-game client".into());
+        }
+
+        if all_clients {
+            let running: Vec<&str> = connected.iter().filter(|(_, _, r)| *r).map(|(id, _, _)| id.as_str()).collect();
+            if !running.is_empty() {
+                for id in &running {
+                    let _ = self.stop_bot(id).await;
+                }
+                return Ok(format!("stopped {} bot(s)", running.len()));
+            }
+            let mut started = 0usize;
+            for (id, _, _) in &connected {
+                if self.start_bot(id).is_ok() {
+                    started += 1;
+                }
+            }
+            return Ok(format!("started {started} bot(s)"));
+        }
+
+        if let Some(pid) = foreground_pid
+            && let Some((id, _, running)) = connected.iter().find(|(_, p, _)| *p == pid)
+        {
+            if *running {
+                self.stop_bot(id).await?;
+                return Ok(format!("stopped focused bot {id}"));
+            }
+            self.start_bot(id)?;
+            return Ok(format!("started focused bot {id}"));
+        }
+
+        let running: Vec<&str> = connected.iter().filter(|(_, _, r)| *r).map(|(id, _, _)| id.as_str()).collect();
+        if !running.is_empty() {
+            for id in &running {
+                let _ = self.stop_bot(id).await;
+            }
+            return Ok(format!("stopped {} running bot(s)", running.len()));
+        }
+
+        let (first_id, _, _) = &connected[0];
+        self.start_bot(first_id)?;
+        Ok(format!("started bot {first_id}"))
     }
 }

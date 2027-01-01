@@ -32,4 +32,12 @@ chosenNames: { [key in number]: string },
 /**
  * Which releases NosVibeBOT updates itself to; absent until the player has chosen.
  */
-updateChannel?: UpdateChannel, };
+updateChannel?: UpdateChannel, 
+/**
+ * Global Windows hotkey to toggle Start/Stop of the main bot (e.g. `"F8"`, `"Ctrl+Shift+B"`).
+ */
+botHotkey?: string, 
+/**
+ * Whether the global bot hotkey toggles all connected characters instead of the focused client.
+ */
+botHotkeyAll: boolean, };

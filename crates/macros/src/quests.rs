@@ -23,6 +23,7 @@ pub struct QuestProgress {
 pub struct QuestTracker {
     active: HashMap<u32, QuestProgress>,
     completed_ids: HashSet<u32>,
+    seen_list: bool,
 }
 
 impl QuestTracker {
@@ -43,6 +44,7 @@ impl QuestTracker {
 
     fn observe_qstlist<'a>(&mut self, words: impl Iterator<Item = &'a str>) {
         let tokens: Vec<&str> = words.collect();
+        self.seen_list = true;
         if tokens.is_empty() {
             // Bare `qstlist` means the character currently has no active quests.
             self.active.clear();
@@ -144,8 +146,13 @@ impl QuestTracker {
     }
 
     fn upsert(&mut self, progress: QuestProgress) {
-        // Keep one active quest per slot (when a new quest replaces an old one in the same slot).
-        self.active.retain(|&id, existing| id == progress.quest_id || existing.slot != progress.slot);
+        self.seen_list = true;
+        // Main quest (slot 1) is singular: a new main quest replaces the previous one.
+        // Secondary/side quests (slot 2+) can share slot type `2` across up to 5 active quests
+        // simultaneously (e.g. Act 5 Desert quests), so never evict other secondary quests here.
+        if progress.slot == 1 {
+            self.active.retain(|&id, existing| id == progress.quest_id || existing.slot != 1);
+        }
         if progress.completed {
             self.completed_ids.insert(progress.quest_id);
         } else {
@@ -155,7 +162,33 @@ impl QuestTracker {
     }
 
     fn remove_slot(&mut self, slot: u32) {
-        self.active.retain(|_, q| q.slot != slot);
+        self.seen_list = true;
+        if slot == 1 || self.active.values().filter(|q| q.slot == slot).count() <= 1 {
+            self.active.retain(|_, q| q.slot != slot);
+        }
+    }
+
+    /// True if at least one `qstlist` or `qsti` packet has been observed for this client.
+    pub fn has_seen_list(&self) -> bool {
+        self.seen_list
+    }
+
+    /// Total number of currently active quests in the quest log.
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Number of currently active secondary/side quests (`slot != 1`), which NosTale caps at 5.
+    pub fn secondary_count(&self) -> usize {
+        self.active.values().filter(|q| q.slot != 1).count()
+    }
+
+    /// Sorted list of currently active quest IDs.
+    #[cfg(test)]
+    pub fn active_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.active.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// True if the character currently has quest `quest_id` active (or any quest when `quest_id == 0`).
@@ -334,5 +367,42 @@ mod tests {
         assert!(tracker.has(2045));
         tracker.observe(&recv("qstlist"));
         assert!(!tracker.has(0));
+    }
+
+    #[test]
+    fn tracks_five_simultaneous_act5_secondary_quests() {
+        let mut tracker = QuestTracker::default();
+        assert!(!tracker.has_seen_list());
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.secondary_count(), 0);
+
+        // Main quest in slot 1 + 5 Act 5 secondary quests all sharing slot 2.
+        tracker.observe(&recv(
+            "qstlist 1 1.3000.10.22.0.0.0.0.0.0.0.0.0.0.0.1 \
+             2.5000.20.1.2.10.0.0.0.0.0.0.0.0.0.1 \
+             2.5002.20.1.0.10.0.0.0.0.0.0.0.0.0.1 \
+             2.5004.20.1.5.10.0.0.0.0.0.0.0.0.0.1 \
+             2.5044.20.1.10.10.1.0.0.0.0.0.0.0.0.1 \
+             2.5050.20.1.0.5.0.0.0.0.0.0.0.0.0.1",
+        ));
+        assert!(tracker.has_seen_list());
+        assert_eq!(tracker.active_count(), 6);
+        assert_eq!(tracker.secondary_count(), 5);
+        assert_eq!(tracker.active_ids(), vec![3000, 5000, 5002, 5004, 5044, 5050]);
+        assert!(tracker.is_completed(5044));
+        assert!(!tracker.is_completed(5000));
+
+        // Progress update via `qsti` for one secondary quest must NOT evict the other 4.
+        tracker.observe(&recv("qsti 2.5000.20.1.10.10.1.0.0.0.0.0.0.0.0.1"));
+        assert_eq!(tracker.active_count(), 6);
+        assert_eq!(tracker.secondary_count(), 5);
+        assert!(tracker.is_completed(5000));
+
+        // Turning in 5044 via `qr` frees one secondary slot (4 left).
+        tracker.observe(&recv("qr 0 0 0 0 0 0 0 0 0 0 0 0 5044"));
+        assert!(!tracker.has(5044));
+        assert!(tracker.is_completed(5044));
+        assert_eq!(tracker.active_count(), 5);
+        assert_eq!(tracker.secondary_count(), 4);
     }
 }

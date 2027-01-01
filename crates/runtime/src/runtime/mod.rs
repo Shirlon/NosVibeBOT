@@ -26,14 +26,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use nosvibebot_bot::Bots;
+use nosvibebot_bot::{Bots, SpSync};
 use nosvibebot_clients::{
     GameClient,
     layouts::{Layouts, Resolved},
 };
 use nosvibebot_configs::library::Library;
 use nosvibebot_game::{ClientInfo, ClientStatus, GameState, Integrity, packets::PacketRule};
-use nosvibebot_link::{Owner, Session, SessionEvent, SessionHub};
+use nosvibebot_link::{Owner, Session, SessionEvent, SessionHub, api};
 use nosvibebot_macros::Macros;
 use nosvibebot_plugin_api::Registered;
 use tokio::{
@@ -116,6 +116,8 @@ pub(super) struct State {
     layouts: HashMap<String, Resolved>,
     /// The client list as it was last announced.
     published: Vec<ClientInfo>,
+    /// Last `(character_id, portrait_icon)` already checked via live skill matching, per client id.
+    sp_match_seen: HashMap<String, (u32, u16)>,
 }
 
 pub(super) enum Injection {
@@ -211,14 +213,79 @@ impl Runtime {
                 Ok(Ok((clients, integrity, peeked, resolved))) => {
                     let mut state = self.state.lock().unwrap();
                     state.injections.retain(|id, _| clients.iter().any(|client| client.id() == *id));
+                    state.sp_match_seen.retain(|id, _| clients.iter().any(|client| client.id() == *id));
                     self.bots.retain(|id| clients.iter().any(|client| client.id() == id));
                     self.macros.retain(|id| clients.iter().any(|client| client.id() == id));
                     state.clients = clients;
                     state.integrity = integrity;
                     state.peeked = peeked;
                     state.layouts = resolved;
+
+                    // Sync mapped SP Skills configs BEFORE publishing `clients` so React reads the
+                    // switched loadout immediately when `portraitIcon` changes (no race condition).
+                    let sp_checks: Vec<(String, u32, u16)> = state
+                        .clients
+                        .iter()
+                        .filter_map(|c| {
+                            let session = self.sessions.get(c.pid)?;
+                            let game = session.game()?;
+                            Some((c.id(), game.player.id, game.player.portrait_icon?))
+                        })
+                        .collect();
+                    let mut switched_clients: Vec<(String, u16)> = Vec::new();
+                    let mut match_tasks: Vec<(String, u32, u16)> = Vec::new();
+                    for (client_id, character_id, portrait_icon) in sp_checks {
+                        match self.bots.sync_sp_skills(&client_id, character_id, portrait_icon) {
+                            SpSync::Switched => {
+                                state.sp_match_seen.insert(client_id.clone(), (character_id, portrait_icon));
+                                switched_clients.push((client_id, portrait_icon));
+                            }
+                            SpSync::Unchanged => {
+                                state.sp_match_seen.insert(client_id, (character_id, portrait_icon));
+                            }
+                            SpSync::NeedsSkillMatch => {
+                                if state.sp_match_seen.get(&client_id) != Some(&(character_id, portrait_icon)) {
+                                    state.sp_match_seen.insert(client_id.clone(), (character_id, portrait_icon));
+                                    match_tasks.push((client_id, character_id, portrait_icon));
+                                }
+                            }
+                            SpSync::Disabled => {}
+                        }
+                    }
+
                     self.publish(&mut state);
                     drop(state);
+
+                    for (client_id, portrait_icon) in switched_clients {
+                        tracing::info!("game client {client_id}: auto-switched Skills config for SP portrait {portrait_icon}");
+                        self.announce(Some(&client_id), Update::Bot { status: self.bots.status(&client_id) });
+                    }
+                    for (client_id, character_id, portrait_icon) in match_tasks {
+                        let runtime = self.clone();
+                        tokio::spawn(async move {
+                            // Give NosTale a short moment after SP morph for `ski` to populate the new skill bar.
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            let Ok(session) = runtime.session(&client_id) else { return };
+                            let Some(game) = session.game() else { return };
+                            if game.player.id != character_id || game.player.portrait_icon != Some(portrait_icon) {
+                                return;
+                            }
+                            let Ok(live_skills) = session.call::<api::skills::List>(()).await else {
+                                runtime.state.lock().unwrap().sp_match_seen.remove(&client_id);
+                                return;
+                            };
+                            if live_skills.is_empty() {
+                                runtime.state.lock().unwrap().sp_match_seen.remove(&client_id);
+                                return;
+                            }
+                            if runtime.bots.match_sp_skills_from_live(&client_id, character_id, portrait_icon, &live_skills) {
+                                tracing::info!(
+                                    "game client {client_id}: auto-matched and switched Skills config for SP portrait {portrait_icon}"
+                                );
+                                runtime.announce(Some(&client_id), Update::Bot { status: runtime.bots.status(&client_id) });
+                            }
+                        });
+                    }
                     // A client that connected since is captured and watched for those who subscribed.
                     self.sync_interest();
                     // The plugins run for the characters that are in the game now.

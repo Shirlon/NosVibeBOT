@@ -62,8 +62,8 @@ export const CHARACTER_TABS: CharacterTab[] = [
     key: 'skills',
     label: 'Skills',
     needs: 'character',
-    render: ({ character, bot }) => (
-      <ConfigSlot kind="skills" bot={bot} source={sourceOf(character)}>
+    render: ({ character, bot, game }) => (
+      <ConfigSlot kind="skills" bot={bot} source={sourceOf(character)} portraitIcon={game.player.portraitIcon}>
         {(skills, change) =>
           skills && <SkillsTab character={character} rules={skills.rules} setRules={(rules) => change(() => ({ rules }))} />
         }

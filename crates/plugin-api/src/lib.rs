@@ -29,7 +29,7 @@ pub use manifest::{Category, Manifest, is_id};
 /// The game as NosVibeBOT knows it: characters, maps, packets.
 pub use nosvibebot_game as game;
 use nosvibebot_game::{
-    Bag, ClientInfo, ClientStatus, Entity, EntityKey, GameState, Skill,
+    Bag, ClientInfo, ClientStatus, Entity, EntityKey, GameState, Skill, TokenState,
     packets::{Packet, PacketDirection, PacketRule},
 };
 /// What NosVibeBOT reads from the game's data files: the catalog of monsters, items and
@@ -194,6 +194,11 @@ pub trait HostApi: Send + Sync + 'static {
     async fn stop_bot(&self, client_id: &str, character_id: u32) -> Result<bool>;
     async fn search(&self, client_id: &str, kind: CatalogKind, query: String) -> Result<Vec<CatalogEntry>>;
     async fn image(&self, client_id: &str, image: ImageRef) -> Result<Option<Vec<u8>>>;
+    /// Live SP11/SP12 token state tracked from incoming `ftpt 8` and `bf 1` packets.
+    fn token_state(&self, client_id: &str, character_id: u32) -> TokenState {
+        let _ = (client_id, character_id);
+        TokenState::default()
+    }
 }
 
 /// NosVibeBOT, as one plugin sees it.
@@ -458,6 +463,11 @@ impl Character {
     /// Stops the bot of this character. Answers whether it ran.
     pub async fn stop_bot(&self) -> Result<bool> {
         self.host.api.stop_bot(&self.client_id, self.id).await
+    }
+
+    /// Live SP11/SP12 token state tracked from incoming `ftpt 8` and `bf 1` packets.
+    pub fn token_state(&self) -> TokenState {
+        self.host.api.token_state(&self.client_id, self.id)
     }
 }
 

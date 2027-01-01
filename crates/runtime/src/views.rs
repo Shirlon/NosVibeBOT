@@ -331,6 +331,13 @@ pub struct SettingsView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub update_channel: Option<UpdateChannel>,
+    /// Global Windows hotkey to toggle Start/Stop of the main bot (e.g. `"F8"`, `"Ctrl+Shift+B"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub bot_hotkey: Option<String>,
+    /// Whether the global bot hotkey toggles all connected characters instead of the focused client.
+    #[serde(default)]
+    pub bot_hotkey_all: bool,
 }
 
 /// What NosVibeBOT knows of its updates (`Topic::Updates`).

@@ -8,11 +8,12 @@
 #include "game/actions.hpp"
 #include "game/client.hpp"
 #include "game/packets.hpp"
+#include "game/render.hpp"
 
 namespace nosvibebot::api {
 
 /// `client.*` — the DLL itself, independent of what the game is doing.
-void register_client_api(Router& router);
+void register_client_api(Router& router, game::RenderControl& render);
 
 /// `layout.load` — the layout (signatures, offsets) of this game client, from the NosVibeBOT
 /// server. Every other group needs it; see game/layout/layout.hpp.

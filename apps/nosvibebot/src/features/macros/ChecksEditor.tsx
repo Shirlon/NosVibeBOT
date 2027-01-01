@@ -212,6 +212,8 @@ function CheckFields({ check, onChange }: { check: Check; onChange: (check: Chec
           {check.questId === 0 && <span className="muted small">(0: main quest)</span>}
         </>
       )
+    case 'active_quests':
+      return <>{compared(10)}</>
     case 'of':
       return <CheckFields check={check.check} onChange={(inner) => onChange({ ...check, check: inner })} />
   }

@@ -6,8 +6,9 @@ interface Kind {
   /** The sentence with its number left out, around which the input is placed. */
   before: string
   after: string
-  /** What a new condition of this kind starts with, and the most it can be. */
+  /** What a new condition of this kind starts with, and the bounds it accepts. */
   initial: number
+  min?: number
   max: number
   /** Only makes sense for a skill in a fight. */
   fightOnly?: boolean
@@ -30,6 +31,17 @@ const KINDS: Kind[] = [
   { type: 'enemies_fewer_than', before: 'Fewer than', after: 'enemies in range', initial: 2, max: 255, fightOnly: true },
   { type: 'target_hp_above', before: 'Target HP above', initial: 50, fightOnly: true, ...PERCENT },
   { type: 'target_hp_below', before: 'Target HP below', initial: 50, fightOnly: true, ...PERCENT },
+  {
+    type: 'enhance_with_tokens',
+    before: 'Use at least',
+    after: 'SP tokens (auto-buff)',
+    initial: 1,
+    min: 1,
+    max: 10,
+    fightOnly: true,
+  },
+  { type: 'tokens_at_least', before: 'SP tokens at least', after: '', initial: 1, min: 1, max: 10, fightOnly: true },
+  { type: 'tokens_below', before: 'SP tokens below', after: '', initial: 2, min: 1, max: 10, fightOnly: true },
 ]
 
 const kindOf = (type: ConditionType) => KINDS.find((kind) => kind.type === type) ?? KINDS[0]!
@@ -37,7 +49,8 @@ const kindOf = (type: ConditionType) => KINDS.find((kind) => kind.type === type)
 /** A condition in words, such as "Player HP below 40%". */
 export function conditionText(condition: Condition): string {
   const kind = kindOf(condition.type)
-  return kind.after === '%' ? `${kind.before} ${condition.value}%` : `${kind.before} ${condition.value} ${kind.after}`
+  if (kind.after === '%') return `${kind.before} ${condition.value}%`
+  return kind.after ? `${kind.before} ${condition.value} ${kind.after}` : `${kind.before} ${condition.value}`
 }
 
 /** Whether a condition limits how often a rule applies rather than being a reason for it. */
@@ -106,12 +119,13 @@ export function ConditionsEditor({ conditions, onChange, match, onMatch, inFight
               value={condition.type}
               onChange={(e) => {
                 const next = kindOf(e.target.value as ConditionType)
-                replace(index, { type: next.type, value: Math.min(condition.value, next.max) })
+                const min = next.min ?? 0
+                replace(index, { type: next.type, value: Math.max(min, Math.min(condition.value, next.max)) })
               }}
             >
               {offered.map((option) => (
                 <option key={option.type} value={option.type}>
-                  {option.before} … {option.after}
+                  {option.after ? `${option.before} … ${option.after}` : `${option.before} …`}
                 </option>
               ))}
             </select>
@@ -119,15 +133,16 @@ export function ConditionsEditor({ conditions, onChange, match, onMatch, inFight
               className="field"
               type="number"
               aria-label="Value"
-              min={0}
+              min={kind.min ?? 0}
               max={kind.max}
               value={condition.value}
               onChange={(e) => {
                 const value = Math.round(Number(e.target.value))
-                if (Number.isFinite(value)) replace(index, { ...condition, value: Math.max(0, Math.min(kind.max, value)) })
+                const min = kind.min ?? 0
+                if (Number.isFinite(value)) replace(index, { ...condition, value: Math.max(min, Math.min(kind.max, value)) })
               }}
             />
-            <span className="muted">{kind.after}</span>
+            {kind.after && <span className="muted">{kind.after}</span>}
             <button
               className="icon-btn"
               aria-label="Remove this condition"
@@ -150,7 +165,7 @@ export function ConditionsEditor({ conditions, onChange, match, onMatch, inFight
         <option value="">+ Condition</option>
         {offered.map((option) => (
           <option key={option.type} value={option.type}>
-            {option.before} … {option.after}
+            {option.after ? `${option.before} … ${option.after}` : `${option.before} …`}
           </option>
         ))}
       </select>

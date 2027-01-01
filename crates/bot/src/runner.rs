@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use nosvibebot_configs::bot::{BotConfig, DropConfig, PointKind, Route, RoutePoint};
+use nosvibebot_configs::bot::{BotConfig, Condition, DropConfig, ItemRule, PointKind, Route, RoutePoint};
 use nosvibebot_game::packets::{PacketDirection, PacketRule};
 use nosvibebot_game::{
     Area, Bag, BagType, Companion, CompanionKind, Entity, EntityKey, EntityType, Item, Monster, Npc, Player, Position, Skill, SkillTarget,
@@ -27,14 +27,20 @@ use tokio::{
 
 use super::{
     Directive, Holds,
-    rules::{Fight, Situation, distance, may_attack, pick_target},
+    rules::{Fight, Situation, critical_hp_threshold, distance, may_attack, pick_target, resolve_token_skill},
 };
 use nosvibebot_link::{CallFailure, ErrorCode, GameLink, api, call};
 
 /// How often the bot looks at the game and decides.
-const TICK: Duration = Duration::from_millis(200);
+const TICK: Duration = Duration::from_millis(120);
 /// A walk is ordered again if the character has not moved for this long.
-const WALK_RETRY: Duration = Duration::from_secs(1);
+const WALK_RETRY: Duration = Duration::from_millis(600);
+/// How often companions are re-ordered to walk while the character is moving along a leg,
+/// so pets hit by monsters mid-lure immediately break off and keep following.
+const COMPANION_WALK_REFRESH: Duration = Duration::from_millis(450);
+/// Beyond this distance from the next leg target, recall companions to the player's cell
+/// first so NosTale's companion pathing never drops a long walk order.
+const MAX_COMPANION_LEG: f32 = 11.0;
 /// How often in a row the game may find no way to a point before the bot gives up.
 const MAX_WALK_FAILURES: u32 = 5;
 /// A kill point is done once no monster has been around it for this long.
@@ -45,18 +51,22 @@ const CAST_GAP: Duration = Duration::from_millis(500);
 const CAST_SETTLE: Duration = Duration::from_millis(900);
 /// How long a pet's or partner's skill is passed over after it could not cast it.
 const COMPANION_SKILL_RETRY: Duration = Duration::from_secs(2);
-/// The shortest time between two uses of items.
+/// The shortest time between two uses of non-urgent items.
 const ITEM_GAP: Duration = Duration::from_secs(1);
-/// How long an item is left alone after the game could not use it (none is left).
+/// The shortest time between two critical HP potion uses (not blocked by cakes/snacks/MP pots,
+/// and long enough for NosTale's server tick + `stat` update so a 100% Full HP pot never double-sips).
+const URGENT_HP_GAP: Duration = Duration::from_millis(1100);
+/// How long a non-urgent item is left alone after the game could not use it (none is left).
 const ITEM_RETRY: Duration = Duration::from_secs(5);
+/// How long an urgent HP potion is left alone after a transient failure (e.g. lag / animation).
+const URGENT_HP_RETRY: Duration = Duration::from_millis(800);
 /// How often the pets and the partner are told again whom to attack.
 const COMPANION_ORDER_EVERY: Duration = Duration::from_secs(2);
 /// "Enemies in range" counts at least this far, in cells, for skills with a short reach.
 const MIN_REACH: f32 = 2.0;
 /// A walk point the bot only passes through counts as reached this many cells before it,
-/// so that the next walk is ordered while the character is still moving: about as far as
-/// a character gets between two looks at the game.
-const PASS_DISTANCE: f32 = 2.5;
+/// so that the next walk is ordered while the character is still moving without slowing down.
+const PASS_DISTANCE: f32 = 3.5;
 /// How long the game gets to change the map once the character stands on a portal.
 const PORTAL_TIME: Duration = Duration::from_secs(8);
 /// Without a route, the character goes back once it is this far from where it started.
@@ -221,6 +231,7 @@ struct Dance {
 #[derive(Default)]
 struct Walk {
     ordered: Option<Order>,
+    companions_walked_at: Option<Instant>,
     failures: u32,
     /// The way to the goal, from the cell grid of the map.
     plan: Option<Plan>,
@@ -323,6 +334,7 @@ struct Bot<R> {
     /// Skills of the pet or the partner it could not cast, and until when they are passed over.
     skills_on_hold: HashMap<RuleKey, Instant>,
     last_item: Option<Instant>,
+    last_urgent_hp_item: Option<Instant>,
     /// When each rule was last applied, for `Condition::Every`.
     used: HashMap<RuleKey, Instant>,
     /// Items the game could not use, and until when they are left alone.
@@ -364,6 +376,7 @@ impl<R: Fn(&str)> Bot<R> {
             last_cast: None,
             skills_on_hold: HashMap::new(),
             last_item: None,
+            last_urgent_hp_item: None,
             used: HashMap::new(),
             items_on_hold: HashMap::new(),
             pickup: None,
@@ -398,7 +411,13 @@ impl<R: Fn(&str)> Bot<R> {
             }
             self.pickup = None;
         }
-        let Some(world) = self.observe(config).await? else {
+        let (dancing, busy) = {
+            let phase = self.place.as_ref().map(|place| &place.phase);
+            let dancing = matches!(phase, Some(Phase::Return(Homing { dance: Some(_), .. } | Homing { asked: Some(_), .. })));
+            let busy = dancing || matches!(phase, Some(Phase::Portal { .. } | Phase::Macro { .. }));
+            (dancing, busy)
+        };
+        let Some(world) = self.observe(config, !dancing).await? else {
             self.place = None;
             self.say("Waiting for a character to enter the game");
             return Ok(Step::Continue);
@@ -413,9 +432,6 @@ impl<R: Fn(&str)> Bot<R> {
 
         // Nothing may break off the dance of an Amulet of Return, nor come between using it
         // and the answer to the server's question: no item, no walk to a drop.
-        let phase = self.place.as_ref().map(|place| &place.phase);
-        let dancing = matches!(phase, Some(Phase::Return(Homing { dance: Some(_), .. } | Homing { asked: Some(_), .. })));
-        let busy = dancing || matches!(phase, Some(Phase::Portal { .. } | Phase::Macro { .. }));
         if !dancing {
             self.use_items(config, &world).await?;
         }
@@ -484,7 +500,7 @@ impl<R: Fn(&str)> Bot<R> {
     /// picking up around the character), or fighting where the character is until nothing is
     /// left.
     async fn directed(&mut self, config: &BotConfig, directive: Directive, macro_name: &str) -> Result<Step> {
-        let Some(world) = self.observe(config).await? else {
+        let Some(world) = self.observe(config, directive.help.items).await? else {
             self.say("Waiting for a character to enter the game");
             return Ok(Step::Continue);
         };
@@ -554,8 +570,13 @@ impl<R: Fn(&str)> Bot<R> {
     }
 
     /// Reads the game; `None` while no character is in it.
-    async fn observe(&self, config: &BotConfig) -> Result<Option<World>> {
+    /// When `allow_urgent_hp` is true, fires urgent player-HP potions immediately right after
+    /// `player.get` before waiting for slower `map.get` / `entities.list` / `skills.list` calls.
+    async fn observe(&mut self, config: &BotConfig, allow_urgent_hp: bool) -> Result<Option<World>> {
         let Some(player) = lenient(call::<api::player::Get>(self.link.as_ref(), ()).await)? else { return Ok(None) };
+        if allow_urgent_hp && player.hp.percent > 0 {
+            self.use_urgent_hp_items(config, &player).await?;
+        }
         let Some(map) = lenient(call::<api::map::Get>(self.link.as_ref(), ()).await)? else { return Ok(None) };
 
         let mut kinds = vec![EntityType::Monster, EntityType::Npc];
@@ -585,19 +606,108 @@ impl<R: Fn(&str)> Bot<R> {
         Ok(Some(World { player, map_id: map.id, map_name: map.name, portals, monsters, items, companions, skills, companion_skills }))
     }
 
-    /// Uses the first item whose rule applies now.
-    async fn use_items(&mut self, config: &BotConfig, world: &World) -> Result<()> {
-        if self.last_item.is_some_and(|at| at.elapsed() < ITEM_GAP) {
-            return Ok(());
+    /// Fires critical emergency HP potion rules (`PlayerHpBelow <= 65%`, lowest threshold first)
+    /// immediately with zero wait for entity/skill reads and never blocked by cakes/snacks/MP pots.
+    async fn use_urgent_hp_items(&mut self, config: &BotConfig, player: &Player) -> Result<bool> {
+        if self.last_urgent_hp_item.is_some_and(|at| at.elapsed() < URGENT_HP_GAP) {
+            return Ok(false);
         }
-        let companions: Vec<&Npc> = world.companions.iter().collect();
-        // A rule without conditions would use up the item as fast as the game allows.
-        for rule in config.items.iter().filter(|rule| rule.enabled && !rule.conditions.is_empty()) {
+        let mut critical: Vec<(u8, &ItemRule)> = config
+            .items
+            .iter()
+            .filter(|rule| rule.enabled && !rule.conditions.is_empty() && !needs_companions(&rule.conditions))
+            .filter_map(|rule| critical_hp_threshold(&rule.conditions).map(|thr| (thr, rule)))
+            .collect();
+        critical.sort_by_key(|(thr, _)| *thr);
+
+        for (_, rule) in critical {
             if self.items_on_hold.get(&rule.vnum).is_some_and(|until| Instant::now() < *until) {
                 continue;
             }
             let since_last_use = self.used.get(&RuleKey::Item(rule.vnum)).map(Instant::elapsed);
-            let situation = Situation { player: &world.player, companions: &companions, since_last_use, fight: None };
+            let situation = Situation { player, companions: &[], since_last_use, fight: None, tokens: self.link.token_state() };
+            if !situation.allows(&rule.conditions, rule.matching) {
+                continue;
+            }
+            let params = api::inventory::UseParams { vnum: rule.vnum };
+            match lenient(call::<api::inventory::Use>(self.link.as_ref(), params).await)? {
+                Some(()) => {
+                    let now = Instant::now();
+                    self.used.insert(RuleKey::Item(rule.vnum), now);
+                    self.last_urgent_hp_item = Some(now);
+                    self.last_item = Some(now);
+                    return Ok(true);
+                }
+                None => {
+                    self.items_on_hold.insert(rule.vnum, Instant::now() + URGENT_HP_RETRY);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Uses the first item whose rule applies now. Critical HP potion rules (`PlayerHpBelow <= 65%`,
+    /// lowest threshold first) always take priority and are never blocked by cakes/snacks/MP pots.
+    async fn use_items(&mut self, config: &BotConfig, world: &World) -> Result<()> {
+        let companions: Vec<&Npc> = world.companions.iter().collect();
+
+        // Pass 1: critical PlayerHpBelow <= 65% rules (lowest threshold first, including companion-checked rules).
+        if self.last_urgent_hp_item.is_none_or(|at| at.elapsed() >= URGENT_HP_GAP) {
+            let mut critical: Vec<(u8, &ItemRule)> = config
+                .items
+                .iter()
+                .filter(|rule| rule.enabled && !rule.conditions.is_empty())
+                .filter_map(|rule| critical_hp_threshold(&rule.conditions).map(|thr| (thr, rule)))
+                .collect();
+            critical.sort_by_key(|(thr, _)| *thr);
+
+            for (_, rule) in critical {
+                if self.items_on_hold.get(&rule.vnum).is_some_and(|until| Instant::now() < *until) {
+                    continue;
+                }
+                let since_last_use = self.used.get(&RuleKey::Item(rule.vnum)).map(Instant::elapsed);
+                let situation = Situation {
+                    player: &world.player,
+                    companions: &companions,
+                    since_last_use,
+                    fight: None,
+                    tokens: self.link.token_state(),
+                };
+                if !situation.allows(&rule.conditions, rule.matching) {
+                    continue;
+                }
+                let params = api::inventory::UseParams { vnum: rule.vnum };
+                match lenient(call::<api::inventory::Use>(self.link.as_ref(), params).await)? {
+                    Some(()) => {
+                        let now = Instant::now();
+                        self.used.insert(RuleKey::Item(rule.vnum), now);
+                        self.last_urgent_hp_item = Some(now);
+                        self.last_item = Some(now);
+                        return Ok(());
+                    }
+                    None => {
+                        self.items_on_hold.insert(rule.vnum, Instant::now() + URGENT_HP_RETRY);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: normal (non-critical) item rules — cakes/snacks (> 65% HP), MP pots, companion pots, etc.
+        if self.last_item.is_some_and(|at| at.elapsed() < ITEM_GAP) {
+            return Ok(());
+        }
+        // A rule without conditions would use up the item as fast as the game allows.
+        for rule in config
+            .items
+            .iter()
+            .filter(|rule| rule.enabled && !rule.conditions.is_empty() && critical_hp_threshold(&rule.conditions).is_none())
+        {
+            if self.items_on_hold.get(&rule.vnum).is_some_and(|until| Instant::now() < *until) {
+                continue;
+            }
+            let since_last_use = self.used.get(&RuleKey::Item(rule.vnum)).map(Instant::elapsed);
+            let situation =
+                Situation { player: &world.player, companions: &companions, since_last_use, fight: None, tokens: self.link.token_state() };
             if !situation.allows(&rule.conditions, rule.matching) {
                 continue;
             }
@@ -767,7 +877,13 @@ impl<R: Fn(&str)> Bot<R> {
                 if enemies.is_empty() {
                     self.target = None;
                     if clear_since.get_or_insert_with(Instant::now).elapsed() >= CLEAR_TIME {
-                        return Ok(place.leave(route));
+                        if let Step::Finished = place.leave(route) {
+                            return Ok(Step::Finished);
+                        }
+                        if let Phase::Travel = place.phase {
+                            return self.head_for(route, world, place).await;
+                        }
+                        return Ok(Step::Continue);
                     }
                     self.say(&format!("Nothing left at {label}"));
                 } else {
@@ -902,19 +1018,44 @@ impl<R: Fn(&str)> Bot<R> {
         }
     }
 
-    /// Without a route: fights what comes near the place the character started at.
+    /// Without a route: in Free Roam mode (`!stay_at_start`, default), fights enemies within
+    /// `combat.radius` of the character and roams via A* to the nearest allowed monster on the
+    /// map without ever snapping back to where it started. With `stay_at_start`, guards `anchor`.
     async fn hold(&mut self, config: &BotConfig, world: &World, place: &mut Place) -> Result<()> {
-        let enemies = enemies_around(config, world, place.anchor);
-        if !enemies.is_empty() {
-            place.walk = Walk::default();
-            return self.fight(config, world, &enemies).await;
+        if config.combat.stay_at_start {
+            let enemies = enemies_around(config, world, place.anchor);
+            if !enemies.is_empty() {
+                place.walk = Walk::default();
+                return self.fight(config, world, &enemies).await;
+            }
+            self.target = None;
+            if distance(world.player.position, place.anchor) > HOLD_DISTANCE {
+                self.say("Going back to where it started");
+                self.walk(place.anchor, world, &mut place.walk, false).await?;
+            } else {
+                self.say("Waiting for monsters (this map has no route)");
+            }
+            return Ok(());
         }
-        self.target = None;
-        if distance(world.player.position, place.anchor) > HOLD_DISTANCE {
-            self.say("Going back to where it started");
-            self.walk(place.anchor, world, &mut place.walk, false).await?;
+
+        // Free Roam: first fight any allowed monster within combat radius around current position.
+        let here = world.player.position;
+        let local = enemies_around(config, world, here);
+        if !local.is_empty() {
+            place.walk = Walk::default();
+            return self.fight(config, world, &local).await;
+        }
+        // Nothing within combat radius: roam via A* toward the nearest allowed monster on the map.
+        let all_allowed: Vec<&Monster> = world.monsters.iter().filter(|m| may_attack(&config.combat, m)).collect();
+        if let Some(next_target) = pick_target(&config.combat, &all_allowed, here) {
+            self.target = Some(next_target.id);
+            let label = if next_target.name.is_empty() { format!("monster #{}", next_target.vnum) } else { next_target.name.clone() };
+            self.say(&format!("Roaming to {label}"));
+            self.walk(next_target.position, world, &mut place.walk, false).await?;
         } else {
-            self.say("Waiting for monsters (this map has no route)");
+            self.target = None;
+            place.walk = Walk::default();
+            self.say("Waiting for monsters");
         }
         Ok(())
     }
@@ -928,12 +1069,26 @@ impl<R: Fn(&str)> Bot<R> {
         if let Some(order) = &mut walk.ordered
             && order.to == hop
         {
-            if order.at.elapsed() < WALK_RETRY {
-                return Ok(None);
-            }
-            if order.from != here {
+            let still_walking = if order.at.elapsed() < WALK_RETRY {
+                true
+            } else if order.from != here {
                 // On its way; look again in a moment.
                 (order.at, order.from) = (Instant::now(), here);
+                true
+            } else {
+                false
+            };
+            if still_walking {
+                // Periodically re-order companions to walk while the player is moving so any
+                // pet hit by a monster mid-leg disengages instead of stopping to fight.
+                if with_companions
+                    && !world.companions.is_empty()
+                    && walk.companions_walked_at.is_none_or(|at| at.elapsed() >= COMPANION_WALK_REFRESH)
+                {
+                    let target = companion_walk_target(here, hop, &world.companions);
+                    lenient(call::<api::companions::Walk>(self.link.as_ref(), api::Cell { x: target.x, y: target.y }).await)?;
+                    walk.companions_walked_at = Some(Instant::now());
+                }
                 return Ok(None);
             }
             // It stands where it stood: something put it off the way (a fight, an item it
@@ -945,7 +1100,9 @@ impl<R: Fn(&str)> Bot<R> {
         let cell = api::Cell { x: hop.x, y: hop.y };
         let found = lenient(call::<api::player::Walk>(self.link.as_ref(), cell).await)?;
         if with_companions {
-            lenient(call::<api::companions::Walk>(self.link.as_ref(), cell).await)?;
+            let target = companion_walk_target(here, hop, &world.companions);
+            lenient(call::<api::companions::Walk>(self.link.as_ref(), api::Cell { x: target.x, y: target.y }).await)?;
+            walk.companions_walked_at = Some(Instant::now());
         }
         walk.ordered = Some(Order { at: Instant::now(), from: here, to: hop });
         if hop != goal {
@@ -979,7 +1136,8 @@ impl<R: Fn(&str)> Bot<R> {
         // next without coming to a halt.
         while let [next, after, ..] = plan.legs.make_contiguous() {
             let (next, after) = (*next, *after);
-            if here == next || (distance(here, next) <= PASS_DISTANCE && grid.in_sight(spot(here), spot(after))) {
+            let within_reach = here.x.abs_diff(after.x).max(here.y.abs_diff(after.y)) <= 15;
+            if here == next || (distance(here, next) <= PASS_DISTANCE && within_reach && grid.in_sight(spot(here), spot(after))) {
                 plan.legs.pop_front();
             } else {
                 break;
@@ -1069,6 +1227,7 @@ impl<R: Fn(&str)> Bot<R> {
     /// the character, its pet and its partner casts it.
     fn next_skill<'a>(&self, config: &BotConfig, world: &'a World, enemies: &[&Monster], target: &Monster) -> Option<Choice<'a>> {
         let companions: Vec<&Npc> = world.companions.iter().collect();
+        let tokens = self.link.token_state();
         config.skills.iter().filter(|rule| rule.enabled).find_map(|rule| {
             let key = RuleKey::Skill(rule.caster, rule.vnum);
             if self.skills_on_hold.get(&key).is_some_and(|until| Instant::now() < *until) {
@@ -1091,8 +1250,22 @@ impl<R: Fn(&str)> Bot<R> {
                 companions: &companions,
                 since_last_use: self.used.get(&key).map(Instant::elapsed),
                 fight: Some(Fight { enemies_in_reach: enemies.iter().filter(in_reach).count(), target_hp: target.hp.percent }),
+                tokens,
             };
-            situation.allows(&rule.conditions, rule.matching).then_some(Choice { caster: rule.caster, skill, slot })
+            if !situation.allows(&rule.conditions, rule.matching) {
+                return None;
+            }
+            if rule.caster.is_none() {
+                let resolved = resolve_token_skill(&rule.conditions, skill, &world.skills, tokens)?;
+                // Guard against double-casting the token enhancer while waiting for its `bf 1` ack.
+                if resolved.vnum != skill.vnum
+                    && self.used.get(&RuleKey::Skill(None, resolved.vnum)).is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
+                {
+                    return None;
+                }
+                return Some(Choice { caster: None, skill: resolved, slot: 0 });
+            }
+            Some(Choice { caster: rule.caster, skill, slot })
         })
     }
 
@@ -1165,6 +1338,13 @@ impl Place {
     }
 }
 
+/// Picks the cell to send companions to while the character walks towards `hop`:
+/// if any living companion has fallen far behind `hop`, recall to `here` so NosTale's
+/// companion pathing never ignores an out-of-range cell and immediately breaks mob aggro.
+fn companion_walk_target(here: Position, hop: Position, companions: &[Npc]) -> Position {
+    if companions.iter().any(|c| c.hp.percent > 0 && distance(c.position, hop) > MAX_COMPANION_LEG) { here } else { hop }
+}
+
 /// The skills of the character, or of its pet or partner, with the keys a companion's are
 /// on, and where the caster stands; `None` while that companion is not out.
 fn skills_of(world: &World, caster: Option<CompanionKind>) -> Option<(Vec<(&Skill, u8)>, Position)> {
@@ -1190,6 +1370,12 @@ fn enemies_within<'a>(config: &BotConfig, world: &'a World, center: Position, ra
 
 /// What the DLL answered; `None` if the game could not do it right now, which passes.
 /// Anything else that goes wrong ends the bot.
+fn needs_companions(conditions: &[Condition]) -> bool {
+    conditions.iter().any(|c| {
+        matches!(c, Condition::PetHpBelow(_) | Condition::PetMpBelow(_) | Condition::PartnerHpBelow(_) | Condition::PartnerMpBelow(_))
+    })
+}
+
 fn lenient<T>(result: Result<T, CallFailure>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -1462,8 +1648,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_bot_without_a_route_fights_where_it_stands() {
         let game = FakeGame::new();
-        let config =
-            BotConfig { skills: vec![shot()], combat: CombatConfig { radius: 5, ..CombatConfig::default() }, ..BotConfig::default() };
+        let config = BotConfig {
+            skills: vec![shot()],
+            combat: CombatConfig { radius: 5, stay_at_start: true, ..CombatConfig::default() },
+            ..BotConfig::default()
+        };
         let (_keep, config) = watch::channel(config);
         let no_macros: MacroStarter = Arc::new(|id| bail!("no macro {id}"));
         // Without a route the bot never ends by itself: it is watched for a while.
@@ -1473,6 +1662,22 @@ mod tests {
         let left: Vec<u32> = game.world.lock().unwrap().monsters.iter().map(|monster| monster.id).collect();
         assert_eq!(left, vec![3]);
         assert!(game.called("player.walk").is_empty(), "nothing made it leave where it stood");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_without_a_route_roams_the_map_by_default() {
+        let game = FakeGame::new();
+        let config =
+            BotConfig { skills: vec![shot()], combat: CombatConfig { radius: 5, ..CombatConfig::default() }, ..BotConfig::default() };
+        assert!(!config.combat.stay_at_start);
+        let (_keep, config) = watch::channel(config);
+        let no_macros: MacroStarter = Arc::new(|id| bail!("no macro {id}"));
+        let run = run(game.clone(), None, config, Holds::default(), no_macros, no_blocker(), |_| {});
+        assert!(tokio::time::timeout(Duration::from_secs(30), run).await.is_err(), "the bot ended");
+
+        let left: Vec<u32> = game.world.lock().unwrap().monsters.iter().map(|monster| monster.id).collect();
+        assert!(left.is_empty(), "free roam should clear distant monsters too, left: {left:?}");
+        assert!(!game.called("player.walk").is_empty(), "free roam walked toward distant monster");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1502,5 +1707,120 @@ mod tests {
         };
         play(&game, config).await.unwrap();
         assert_eq!(game.world.lock().unwrap().player.position, Position { x: 30, y: 12 });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn urgent_hp_potion_fires_before_non_hp_items_and_ignores_mp_gap() {
+        use nosvibebot_configs::bot::{Condition, ConditionMatch, ItemRule};
+
+        let game = FakeGame::new();
+        {
+            let mut world = game.world.lock().unwrap();
+            world.player.hp.percent = 30;
+            world.player.mp.percent = 20;
+            world.bags.push(Bag {
+                bag_type: BagType::Main,
+                slots: Some(48),
+                items: vec![
+                    InventoryItem { slot: 0, vnum: 1007, name: "Mana Potion".into(), icon: 0, quantity: 10, kind: None },
+                    InventoryItem { slot: 1, vnum: 1244, name: "Divine Recovery Potion".into(), icon: 0, quantity: 10, kind: None },
+                ],
+            });
+        }
+        let config = BotConfig {
+            items: vec![
+                ItemRule {
+                    vnum: 1007,
+                    icon: 0,
+                    name: "Mana Potion".into(),
+                    enabled: true,
+                    conditions: vec![Condition::PlayerMpBelow(50)],
+                    matching: ConditionMatch::All,
+                },
+                ItemRule {
+                    vnum: 1244,
+                    icon: 0,
+                    name: "Divine Recovery Potion".into(),
+                    enabled: true,
+                    conditions: vec![Condition::PlayerHpBelow(60)],
+                    matching: ConditionMatch::All,
+                },
+            ],
+            ..BotConfig::default()
+        };
+        let (_keep, config) = watch::channel(config);
+        let no_macros: MacroStarter = Arc::new(|id| bail!("no macro {id}"));
+        let run = run(game.clone(), None, config, Holds::default(), no_macros, no_blocker(), |_| {});
+        let _ = tokio::time::timeout(Duration::from_millis(600), run).await;
+
+        let uses: Vec<u32> =
+            game.called("inventory.use").into_iter().filter_map(|p| p.get("vnum").and_then(|v| v.as_u64()).map(|v| v as u32)).collect();
+        assert_eq!(uses.first().copied(), Some(1244), "urgent 100% HP potion must fire before MP potion, got: {uses:?}");
+        assert_eq!(
+            uses.iter().filter(|&&v| v == 1244).count(),
+            1,
+            "full HP potion must not double-sip before server heal settles, got: {uses:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cake_above_full_hp_potion_never_starves_emergency_heal() {
+        use nosvibebot_configs::bot::{Condition, ConditionMatch, ItemRule};
+
+        let game = FakeGame::new();
+        {
+            let mut world = game.world.lock().unwrap();
+            world.player.hp.percent = 25;
+            world.player.mp.percent = 40;
+            world.bags.push(Bag {
+                bag_type: BagType::Main,
+                slots: Some(48),
+                items: vec![
+                    InventoryItem { slot: 0, vnum: 2327, name: "Fresh Cream Cake".into(), icon: 0, quantity: 10, kind: None },
+                    InventoryItem { slot: 1, vnum: 1244, name: "Divine Recovery Potion".into(), icon: 0, quantity: 10, kind: None },
+                    InventoryItem { slot: 2, vnum: 1122, name: "Cylloan Spring Water".into(), icon: 0, quantity: 10, kind: None },
+                ],
+            });
+        }
+        // Exact real-world layout: Fresh Cream Cake (< 80% HP or < 50% MP) listed ABOVE Divine Recovery Potion (< 35%)!
+        let config = BotConfig {
+            items: vec![
+                ItemRule {
+                    vnum: 2327,
+                    icon: 0,
+                    name: "Fresh Cream Cake".into(),
+                    enabled: true,
+                    conditions: vec![Condition::PlayerHpBelow(80), Condition::PlayerMpBelow(50)],
+                    matching: ConditionMatch::Any,
+                },
+                ItemRule {
+                    vnum: 1244,
+                    icon: 0,
+                    name: "Divine Recovery Potion".into(),
+                    enabled: true,
+                    conditions: vec![Condition::PlayerHpBelow(35)],
+                    matching: ConditionMatch::Any,
+                },
+                ItemRule {
+                    vnum: 1122,
+                    icon: 0,
+                    name: "Cylloan Spring Water".into(),
+                    enabled: true,
+                    conditions: vec![Condition::PlayerHpBelow(30)],
+                    matching: ConditionMatch::All,
+                },
+            ],
+            ..BotConfig::default()
+        };
+        let (_keep, config) = watch::channel(config);
+        let no_macros: MacroStarter = Arc::new(|id| bail!("no macro {id}"));
+        let run = run(game.clone(), None, config, Holds::default(), no_macros, no_blocker(), |_| {});
+        let _ = tokio::time::timeout(Duration::from_millis(600), run).await;
+
+        let uses: Vec<u32> =
+            game.called("inventory.use").into_iter().filter_map(|p| p.get("vnum").and_then(|v| v.as_u64()).map(|v| v as u32)).collect();
+        // Lowest threshold (Cylloan Spring Water < 30%) fires FIRST, never starved by Fresh Cream Cake (< 80%), and only once!
+        assert_eq!(uses.first().copied(), Some(1122), "critical HP potion must beat cake listed above it, got: {uses:?}");
+        assert_eq!(uses.iter().filter(|&&v| v == 1122 || v == 1244).count(), 1, "must not double-sip critical HP pot: {uses:?}");
     }
 }

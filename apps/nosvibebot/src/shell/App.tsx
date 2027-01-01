@@ -13,6 +13,7 @@ import { Welcome } from '../features/welcome/Welcome.tsx'
 import { ErrorBoundary } from './ErrorBoundary.tsx'
 import { PAGES, type PageContext, pageOf } from './registry.tsx'
 import { Shell } from './Shell.tsx'
+import { CctvWindow } from '../features/cctv/CctvWindow.tsx'
 
 /**
  * What was asked of NosVibeBOT and answered. An answer is the truth of a moment: asked
@@ -49,6 +50,9 @@ function Window() {
 
   // Until NosVibeBOT has told which clients and plugins there are, every page would say there are none.
   if (!characters || !plugins || !settings || welcome === undefined) return null
+  if (route[0] === 'cctv') {
+    return <CctvWindow characters={characters} />
+  }
   if (welcome === 'ask') return <Welcome settings={settings} onDone={welcomed} />
 
   const page = pageOf(route)

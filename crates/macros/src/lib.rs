@@ -108,6 +108,8 @@ pub struct ClientShared {
     holds_sync: tokio::sync::Mutex<()>,
     /// Active & completed quest state observed from `qstlist` and `qsti` packets.
     quests: Mutex<quests::QuestTracker>,
+    /// Passive Time-Space state (`rbr`, `rsfn`, `rsfp`, `score`) so `already inside` clears know the room grid.
+    timespace: Mutex<timespace::TimeSpaceTracker>,
 }
 
 #[derive(Default)]
@@ -189,6 +191,7 @@ impl ClientShared {
             held: Mutex::default(),
             holds_sync: tokio::sync::Mutex::default(),
             quests: Mutex::default(),
+            timespace: Mutex::default(),
         }
     }
 
@@ -483,7 +486,7 @@ fn bot_configs(host: &dyn Host, body: &MacroConfig, clients: &[String]) -> Resul
 
 /// Runs a script to its end.
 async fn execute(ctx: Arc<Ctx>, source: String) -> LuaResult<()> {
-    if source.contains("quests.") {
+    if source.contains("quests.") || source.contains("npc_quests") {
         ctx.ensure_quest_capture();
     }
     let lua = sandbox::new_vm(ctx.guard.clone(), |lua| api::install(lua, ctx.clone()))?;
@@ -805,6 +808,14 @@ impl Macros {
         for packet in packets {
             if packet.text.starts_with("qstlist") || packet.text.starts_with("qsti") || packet.text.starts_with("qr ") {
                 client.quests.lock().unwrap().observe(packet);
+            }
+            if packet.text.starts_with("rbr ")
+                || packet.text.starts_with("rsfn ")
+                || packet.text.starts_with("rsfp ")
+                || packet.text.starts_with("score ")
+                || packet.text == "score"
+            {
+                client.timespace.lock().unwrap().observe(packet);
             }
         }
         if client.packets.receiver_count() == 0 {

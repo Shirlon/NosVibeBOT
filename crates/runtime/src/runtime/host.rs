@@ -177,6 +177,26 @@ impl Host for RuntimeHost {
         })
     }
 
+    fn dialog_quest_actions(&self, client_id: &str, dialog: u32) -> BoxFuture<'static, (Vec<u32>, Vec<u32>)> {
+        let files = self.0.game_dir(client_id).ok().map(|data_dir| self.0.images.files(data_dir));
+        Box::pin(async move {
+            let Some(files) = files else {
+                return (Vec::new(), Vec::new());
+            };
+            match tokio::task::spawn_blocking(move || files.dialogs()).await {
+                Ok(Ok(dialogs)) => {
+                    let actions = dialogs.quest_actions(dialog);
+                    (actions.accept, actions.turn_in)
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("cannot read the NPC dialogs of the game files: {e}");
+                    (Vec::new(), Vec::new())
+                }
+                Err(_) => (Vec::new(), Vec::new()),
+            }
+        })
+    }
+
     fn script_dialog(&self, client_id: &str, script_id: u32, step_id: u32) -> BoxFuture<'static, Option<u32>> {
         let files = self.0.game_dir(client_id).ok().map(|data_dir| self.0.images.files(data_dir));
         Box::pin(async move {

@@ -5,6 +5,7 @@ import type { CastTarget } from "./CastTarget";
 import type { Check } from "./Check";
 import type { GameRef } from "./GameRef";
 import type { MonsterKind } from "./MonsterKind";
+import type { NpcQuestMode } from "./NpcQuestMode";
 import type { PacketDirection } from "./PacketDirection";
 import type { PathPoint } from "./PathPoint";
 import type { Position } from "./Position";
@@ -47,7 +48,7 @@ leaveOnly?: boolean, } | { "type": "clear_time_space", stone?: Position, mode: T
 /**
  * Maximum time in seconds for the whole Time-Space (0 = default 900 s).
  */
-timeoutSeconds: number, } | { "type": "npc_run", npc: GameRef, command: string, } | { "type": "answer_prompt", choice: PromptChoice, contains?: string, timeoutSeconds: number, } | { "type": "interact_object", target: GameRef, radius: number, } | { "type": "claim_quest_reward", 
+timeoutSeconds: number, } | { "type": "npc_run", npc: GameRef, command: string, } | { "type": "npc_quests", npc: GameRef, mode: NpcQuestMode, maxQuests: number, } | { "type": "answer_prompt", choice: PromptChoice, contains?: string, timeoutSeconds: number, } | { "type": "interact_object", target: GameRef, radius: number, } | { "type": "claim_quest_reward", 
 /**
  * Quest ID to claim (0 = auto-claim completed main/active quest).
  */

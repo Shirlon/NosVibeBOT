@@ -14,8 +14,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use nosvibebot_game::{
-    Entity, EntityChanges, GameState,
-    packets::{PacketDirection, PacketRule},
+    Entity, EntityChanges, GameState, TOKEN_ENHANCEMENT_CARDS, TokenState,
+    packets::{Packet, PacketDirection, PacketRule},
 };
 use serde_json::Value;
 use tokio::{
@@ -92,6 +92,8 @@ pub struct Session {
     requests: mpsc::Sender<Request>,
     /// Last known game state, refreshed by the session's own task.
     game: Mutex<Option<GameState>>,
+    /// Live SP11/SP12 token count & enhancement mode tracked from incoming packets.
+    tokens: Mutex<TokenTracker>,
     packets: PacketControl,
     entity_watch: Mutex<EntityWatch>,
     layout: Mutex<LayoutState>,
@@ -166,6 +168,112 @@ impl Owner {
 
     pub fn named(name: impl Into<String>) -> Self {
         Self(Cow::Owned(name.into()))
+    }
+}
+
+/// Tracks live SP11/SP12 token gauge, token count, and `124.3` token-enhancement mode buff
+/// (`ftpt 8 <gauge> <tokens>` and `bf 1 <self_id> <charge>.<card_id>.<tenths> <lvl>`).
+#[derive(Default)]
+struct TokenTracker {
+    tokens: u8,
+    gauge: u8,
+    enhancement_until: Option<Instant>,
+    last_morph: Option<u32>,
+    last_character_id: Option<u32>,
+}
+
+impl TokenTracker {
+    fn snapshot(&self, now: Instant) -> TokenState {
+        let enhancement_active = self.enhancement_until.is_some_and(|until| now < until);
+        TokenState { tokens: self.tokens, gauge: self.gauge, enhancement_active }
+    }
+
+    fn reset(&mut self) {
+        self.tokens = 0;
+        self.gauge = 0;
+        self.enhancement_until = None;
+    }
+
+    fn observe(&mut self, packet: &Packet, self_id: Option<u32>, now: Instant) {
+        if packet.direction != PacketDirection::Received {
+            return;
+        }
+        let mut parts = packet.text.split_whitespace();
+        let Some(header) = parts.next() else { return };
+        match header {
+            "ftpt" => {
+                let (Some(bar), Some(val1), Some(val2)) = (parts.next(), parts.next(), parts.next()) else { return };
+                match bar.parse::<u8>() {
+                    Ok(8) => {
+                        if let Ok(gauge) = val1.parse::<u8>() {
+                            self.gauge = gauge;
+                        }
+                        if let Ok(tokens) = val2.parse::<u8>() {
+                            self.tokens = tokens;
+                        }
+                    }
+                    Ok(_) => {
+                        // Different SP bar type (e.g. Rage/Heat): not a token SP.
+                        self.reset();
+                    }
+                    Err(_) => {}
+                }
+            }
+            "bf" => {
+                // `bf 1 <player_id> <charge>.<card_id>.<tenths> <caster_level>`
+                if parts.next() != Some("1") {
+                    return;
+                }
+                let Ok(entity_id) = parts.next().unwrap_or_default().parse::<u32>() else { return };
+                if self_id.is_some_and(|me| me != entity_id) {
+                    return;
+                }
+                let Some(buff_spec) = parts.next() else { return };
+                let mut fields = buff_spec.split('.');
+                let (_charge, Some(card), Some(tenths)) = (fields.next(), fields.next(), fields.next()) else { return };
+                let (Ok(card_id), Ok(tenths)) = (card.parse::<u16>(), tenths.parse::<u64>()) else { return };
+                if !TOKEN_ENHANCEMENT_CARDS.contains(&card_id) {
+                    return;
+                }
+                if tenths > 0 {
+                    self.enhancement_until = Some(now + Duration::from_millis(tenths.saturating_mul(100)));
+                } else {
+                    self.enhancement_until = None;
+                }
+            }
+            "c_mode" => {
+                // `c_mode 1 <player_id> <morph> ...` — reset only when our morph actually changes.
+                if parts.next() != Some("1") {
+                    return;
+                }
+                let (Ok(entity_id), Ok(morph)) =
+                    (parts.next().unwrap_or_default().parse::<u32>(), parts.next().unwrap_or_default().parse::<u32>())
+                else {
+                    return;
+                };
+                if self_id.is_some_and(|me| me != entity_id) {
+                    return;
+                }
+                if self.last_morph.is_some_and(|prev| prev != morph) {
+                    self.reset();
+                }
+                self.last_morph = Some(morph);
+            }
+            "c_info" => {
+                // `c_info <name> - <group> <family> <family_name> <char_id> ...`
+                if let Some(id_str) = parts.nth(5)
+                    && let Ok(cid) = id_str.parse::<u32>()
+                    && self.last_character_id.is_some_and(|prev| prev != cid)
+                {
+                    self.reset();
+                    self.last_morph = None;
+                }
+                if let Some(cid) = packet.text.split_whitespace().nth(6).and_then(|s| s.parse::<u32>().ok()) {
+                    self.last_character_id = Some(cid);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -262,6 +370,11 @@ impl Session {
     /// The character and map, as of the last refresh; `None` while no character is in the game.
     pub fn game(&self) -> Option<GameState> {
         self.game.lock().unwrap().clone()
+    }
+
+    /// Live SP11/SP12 token state tracked from incoming `ftpt 8` and `bf 1` packets.
+    pub fn token_state(&self) -> TokenState {
+        self.tokens.lock().unwrap().snapshot(Instant::now())
     }
 
     /// Calls a method of the DLL (see [`api`]) and waits for its result.
@@ -460,6 +573,7 @@ pub(super) async fn run(pipe: NamedPipeServer, pid: u32, hub: &SessionHub) -> Re
         version,
         requests,
         game: Mutex::default(),
+        tokens: Mutex::default(),
         packets: PacketControl::default(),
         entity_watch: Mutex::default(),
         layout: Mutex::default(),
@@ -555,6 +669,14 @@ async fn receive(mut incoming: wire::Incoming, calls: &Mutex<Calls>, session: &S
                 for packet in &mut packets {
                     let length = packet.text.trim_end_matches(['\r', '\n']).len();
                     packet.text.truncate(length);
+                }
+                {
+                    let self_id = session.game.lock().unwrap().as_ref().map(|g| g.player.id);
+                    let now = Instant::now();
+                    let mut tracker = session.tokens.lock().unwrap();
+                    for packet in &packets {
+                        tracker.observe(packet, self_id, now);
+                    }
                 }
                 hub.report(pid, SessionEvent::Packets { packets, dropped });
             }
@@ -817,5 +939,46 @@ mod tests {
         assert_eq!(wishes.set_blocked(&Owner::PLAYER, Vec::new()), [rule("su")]);
         assert_eq!(wishes.all_blocked(), [rule("in")]);
         assert_eq!(wishes.blocked.len(), 1);
+    }
+
+    fn recv(text: &str) -> Packet {
+        Packet { seq: 0, time: 0, direction: PacketDirection::Received, text: text.into(), blocked: false, injected: false }
+    }
+
+    #[test]
+    fn token_tracker_parses_live_sp11_ftpt_and_bf_packets() {
+        let mut tracker = TokenTracker::default();
+        let t0 = Instant::now();
+
+        // Charging gauge 10 -> 70 -> rollover to 1 token (exact official Stonebreaker capture).
+        tracker.observe(&recv("ftpt 8 10 0"), Some(7732), t0);
+        assert_eq!(tracker.snapshot(t0), TokenState { tokens: 0, gauge: 10, enhancement_active: false });
+
+        tracker.observe(&recv("ftpt 8 0 1"), Some(7732), t0);
+        assert_eq!(tracker.snapshot(t0), TokenState { tokens: 1, gauge: 0, enhancement_active: false });
+
+        tracker.observe(&recv("ftpt 8 10 1"), Some(7732), t0);
+        assert_eq!(tracker.snapshot(t0), TokenState { tokens: 1, gauge: 10, enhancement_active: false });
+
+        // Mineral Injection activates card 4140 (Injection Mode) for 10.0 s (100 tenths).
+        tracker.observe(&recv("bf 1 7732 0.4140.100 99"), Some(7732), t0);
+        assert_eq!(tracker.snapshot(t0), TokenState { tokens: 1, gauge: 10, enhancement_active: true });
+
+        // Another player's buff removal must not clear our enhancement mode.
+        tracker.observe(&recv("bf 1 9999 0.4140.0 99"), Some(7732), t0);
+        assert!(tracker.snapshot(t0).enhancement_active);
+
+        // Consuming token on Rotational Defence: ftpt 8 10 0 + bf 1 7732 0.4140.0 99.
+        tracker.observe(&recv("ftpt 8 10 0"), Some(7732), t0);
+        tracker.observe(&recv("bf 1 7732 0.4140.0 99"), Some(7732), t0);
+        assert_eq!(tracker.snapshot(t0), TokenState { tokens: 0, gauge: 10, enhancement_active: false });
+
+        // Morph change resets tokens, whereas repeating the same morph keeps them.
+        tracker.observe(&recv("c_mode 1 7732 51 15 0 0 100 0"), Some(7732), t0);
+        tracker.observe(&recv("ftpt 8 20 2"), Some(7732), t0);
+        tracker.observe(&recv("c_mode 1 7732 51 15 0 0 100 0"), Some(7732), t0);
+        assert_eq!(tracker.snapshot(t0).tokens, 2);
+        tracker.observe(&recv("c_mode 1 7732 0 0 0 0 100 0"), Some(7732), t0);
+        assert_eq!(tracker.snapshot(t0), TokenState::default());
     }
 }

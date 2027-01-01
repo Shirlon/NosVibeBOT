@@ -12,8 +12,8 @@ use nosvibebot_configs::{
     bot::{BotConfig, BotStatus},
     config::{Config, ConfigBody, FORMAT},
     macros::{
-        BotAction, BotHelp, Check, Cmp, GameRef, LogLevel, MacroCharacter, MacroConfig, MacroMember, PathPoint, Permission, Program,
-        RunState, Step, Trigger,
+        BotAction, BotHelp, Check, Cmp, GameRef, LogLevel, MacroCharacter, MacroConfig, MacroMember, NpcQuestMode, PathPoint, Permission,
+        Program, RunState, Step, Trigger,
     },
 };
 use nosvibebot_game::{
@@ -23,7 +23,7 @@ use nosvibebot_game::{
 use nosvibebot_gamefiles::MapGrid;
 use nosvibebot_link::{
     GameLink,
-    testkit::{FakeGame, ground_item, monster},
+    testkit::{FakeGame, ground_item, monster, npc},
 };
 use serde_json::json;
 
@@ -102,6 +102,12 @@ impl Host for FakeHost {
     fn dialog_answer(&self, _: &str, dialog: u32) -> BoxFuture<'static, Option<String>> {
         // The time-space mentor of the game files.
         Box::pin(async move { (dialog == 3318).then(|| "n_run 6 0".to_owned()) })
+    }
+    fn dialog_quest_actions(&self, _: &str, dialog: u32) -> BoxFuture<'static, (Vec<u32>, Vec<u32>)> {
+        // Harbour Guard Tom (Act 5.1 Mortaz Desert Port, dialog 100).
+        Box::pin(async move {
+            if dialog == 100 { (vec![5000, 5002, 5004, 5030, 5036, 5044, 5046], vec![5001, 5003]) } else { (Vec::new(), Vec::new()) }
+        })
     }
     fn report(&self, _: MacroEvent) {}
 }
@@ -908,4 +914,95 @@ async fn an_armed_macro_follows_its_config_and_goes_with_it() {
 
     setup.engine.forget(&["low".to_owned()]);
     assert!(setup.engine.describe("c").armed.is_empty());
+}
+
+/// `Step::NpcQuests` turns in active/completed quests (`n_run 200`), claims rewards, and
+/// accepts available quests (`n_run 3006`) up to `max_quests` (5 secondary quests), while
+/// `Check::ActiveQuests` reflects the live count.
+#[tokio::test]
+async fn npc_quests_turns_in_and_accepts_up_to_five_secondary_quests() {
+    let setup = setup();
+    setup.game.world.lock().unwrap().npcs = vec![npc(9403, 1062, "Harbour Guard Tom", 12, 10)];
+
+    // Start with 1 Main Quest (slot 1) + 1 completed Act 5 turn-in quest (5001, slot 2).
+    let (run_id, mut done) = setup
+        .engine
+        .start(
+            &setup.dyn_host,
+            "c",
+            config(
+                "a5",
+                MacroConfig::of_steps(vec![
+                    Step::NpcQuests {
+                        npc: GameRef { vnum: 1062, name: "Harbour Guard Tom".into(), icon: 0 },
+                        mode: NpcQuestMode::Both,
+                        max_quests: 5,
+                    },
+                    Step::If {
+                        checks: vec![Check::ActiveQuests { cmp: Cmp::Equal, value: 6 }],
+                        any: false,
+                        then: vec![Step::Log { text: "full_quest_log".into() }],
+                        otherwise: vec![Step::Log { text: "unexpected_count".into() }],
+                    },
+                ]),
+            ),
+            Vec::new(),
+            "test",
+        )
+        .unwrap();
+
+    // Seed initial quest list and simulate server replies for `npc_req`, `n_run 200`, `n_run 3006`.
+    let server = {
+        let (engine, game) = (setup.engine.clone(), setup.game.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            engine.packets("c", &[received("qstlist 1 1.3000.10.22.0.0.0.0.0.0.0.0.0.0.0.1 2.5001.20.22.0.0.0.0.0.0.0.0.0.0.0.1", false)]);
+            let mut handled = 0usize;
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let sent = injected(&game);
+                for (dir, text) in sent.iter().skip(handled) {
+                    if dir != "sent" {
+                        continue;
+                    }
+                    if text == "npc_req 2 9403" {
+                        engine.packets("c", &[received("npc_req 2 9403 100", false)]);
+                    } else if let Some(rest) = text.strip_prefix("n_run 200 ") {
+                        let qid: u32 = rest.split_whitespace().next().unwrap().parse().unwrap();
+                        engine.packets("c", &[received(&format!("qr 0 0 0 0 0 0 0 0 0 0 0 0 {qid}"), false)]);
+                    } else if let Some(rest) = text.strip_prefix("n_run 3006 ") {
+                        let qid: u32 = rest.split_whitespace().next().unwrap().parse().unwrap();
+                        engine.packets("c", &[received(&format!("qsti 2.{qid}.20.1.0.10.0.0.0.0.0.0.0.0.0.1"), false)]);
+                    }
+                }
+                handled = sent.len();
+            }
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), done.wait_for(|done| *done)).await.unwrap().unwrap();
+    server.abort();
+    let run = setup.find(&run_id);
+    assert_eq!(run.state, RunState::Finished, "{:?}", run.error);
+
+    let sent_texts: Vec<String> = injected(&setup.game).into_iter().filter(|(d, _)| d == "sent").map(|(_, t)| t).collect();
+    // Turned in active 5001 (skipped inactive 5003), then accepted exactly 5 quests (stopped before 5044/5046!).
+    assert!(sent_texts.contains(&"n_run 200 5001 2 9403".to_owned()), "{sent_texts:?}");
+    assert!(!sent_texts.contains(&"n_run 200 5003 2 9403".to_owned()), "{sent_texts:?}");
+    for accepted in [5000, 5002, 5004, 5030, 5036] {
+        assert!(sent_texts.contains(&format!("n_run 3006 {accepted} 2 9403")), "{sent_texts:?}");
+    }
+    assert!(!sent_texts.contains(&"n_run 3006 5044 2 9403".to_owned()), "must stop at 5/5 secondary quests: {sent_texts:?}");
+    assert!(setup.logs().contains(&(LogLevel::Info, "full_quest_log".into())), "{:?}", setup.logs());
+}
+
+/// `kill_all({ radius = 0 })` roams the whole map to reach distant matching monsters.
+#[tokio::test]
+async fn kill_all_zero_radius_roams_the_whole_map() {
+    let setup = setup();
+    setup.game.world.lock().unwrap().monsters = vec![monster(9, 1020, 70, 70)];
+    let run = setup.run(script("assert(kill_all({ radius = 0, vnum = 1020 }) == 1)")).await;
+    assert_eq!(run.state, RunState::Finished, "{:?}", run.error);
+    assert!(setup.game.world.lock().unwrap().monsters.is_empty());
+    assert_eq!(setup.game.world.lock().unwrap().player.position, Position { x: 70, y: 70 });
 }

@@ -32,4 +32,10 @@ attackWithCompanions: boolean,
 /**
  * Whether bosses are left alone, whatever `filter` says.
  */
-ignoreBosses: boolean, };
+ignoreBosses: boolean, 
+/**
+ * Without a route: when `true`, the bot stays near where it started and walks back to it;
+ * when `false` (default, Free Roam), it fights nearby monsters and roams via A* to the
+ * nearest allowed monster on the map without snapping back.
+ */
+stayAtStart: boolean, };

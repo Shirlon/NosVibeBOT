@@ -41,17 +41,38 @@ impl Images {
                     icon: monster.icon,
                     level: Some(monster.level),
                     is_boss: monster.is_boss,
+                    price: None,
+                    item_type: None,
+                    item_subtype: None,
                 })
                 .collect(),
             CatalogKind::Item => catalog
                 .search_items(query)
                 .into_iter()
-                .map(|item| CatalogEntry { vnum: item.vnum, name: item.name.clone(), icon: item.icon, level: None, is_boss: false })
+                .map(|item| CatalogEntry {
+                    vnum: item.vnum,
+                    name: item.name.clone(),
+                    icon: item.icon,
+                    level: None,
+                    is_boss: false,
+                    price: Some(item.price),
+                    item_type: Some(item.item_type),
+                    item_subtype: Some(item.item_subtype),
+                })
                 .collect(),
             CatalogKind::Skill => catalog
                 .search_skills(query)
                 .into_iter()
-                .map(|skill| CatalogEntry { vnum: skill.vnum, name: skill.name.clone(), icon: skill.icon, level: None, is_boss: false })
+                .map(|skill| CatalogEntry {
+                    vnum: skill.vnum,
+                    name: skill.name.clone(),
+                    icon: skill.icon,
+                    level: None,
+                    is_boss: false,
+                    price: None,
+                    item_type: None,
+                    item_subtype: None,
+                })
                 .collect(),
         })
     }

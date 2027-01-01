@@ -24,7 +24,7 @@ use std::{
 
 pub use archive::Archive;
 pub use catalog::{Catalog, ItemKind, MonsterKind, SEARCH_LIMIT, SkillKind};
-pub use dialogs::Dialogs;
+pub use dialogs::{Dialogs, NpcQuestActions};
 pub use entry::{CatalogEntry, CatalogKind, ImageRef};
 pub use grid::MapGrid;
 pub use path::{MAX_LEG, Spot};

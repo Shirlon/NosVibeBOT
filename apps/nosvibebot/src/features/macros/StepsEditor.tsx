@@ -413,8 +413,13 @@ function StepFields({ step, onChange }: { step: Step; onChange: (step: Step) => 
       return (
         <>
           <span className="muted">within</span>
-          <NumberInput label="Radius in cells" value={step.radius} max={100} onChange={(radius) => onChange({ ...step, radius })} />
-          <span className="muted">cells</span>
+          <NumberInput
+            label="Radius in cells; 0 roams the whole map"
+            value={step.radius}
+            max={100}
+            onChange={(radius) => onChange({ ...step, radius })}
+          />
+          <span className="muted">{step.radius === 0 ? 'cells (whole map roam)' : 'cells'}</span>
           <MonsterList monsters={step.monsters ?? []} onChange={(monsters) => onChange({ ...step, monsters })} />
           {timeout(step.timeoutSeconds, (timeoutSeconds) => onChange({ ...step, timeoutSeconds }))}
         </>
@@ -728,6 +733,35 @@ function StepFields({ step, onChange }: { step: Step; onChange: (step: Step) => 
             value={step.command}
             onChange={(command) => onChange({ ...step, command })}
           />
+        </>
+      )
+    case 'npc_quests':
+      return (
+        <>
+          <RefPicker kind="npc" value={step.npc} onChange={(npc) => onChange({ ...step, npc })} />
+          <Select
+            label="Quest action"
+            value={step.mode ?? 'both'}
+            options={[
+              ['both', 'Turn in & accept'],
+              ['turn_in_only', 'Turn in only'],
+              ['accept_only', 'Accept only'],
+            ]}
+            onChange={(mode) => onChange({ ...step, mode })}
+          />
+          {(step.mode ?? 'both') !== 'turn_in_only' && (
+            <>
+              <span className="muted">up to</span>
+              <NumberInput
+                label="Max simultaneous side quests (Act 5 cap is 5)"
+                value={step.maxQuests ?? 5}
+                min={1}
+                max={10}
+                onChange={(maxQuests) => onChange({ ...step, maxQuests: Math.max(1, Math.round(maxQuests)) })}
+              />
+              <span className="muted">quests</span>
+            </>
+          )}
         </>
       )
     case 'answer_prompt':

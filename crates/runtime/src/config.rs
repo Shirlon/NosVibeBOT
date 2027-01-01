@@ -44,6 +44,13 @@ pub struct Settings {
     /// an update (or a change of channel) since then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_version: Option<String>,
+    /// Global Windows hotkey to toggle Start/Stop of the main bot (e.g. `"F8"`, `"Ctrl+Shift+B"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_hotkey: Option<String>,
+    /// When true, the global bot hotkey toggles all connected in-game characters; when false,
+    /// it toggles the focused game window (falling back to stopping running bots or starting the first).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bot_hotkey_all: bool,
 }
 
 /// Which releases of NosVibeBOT are installed as updates.

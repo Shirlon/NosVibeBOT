@@ -13,4 +13,12 @@ routes: Array<string>,
  * The macros the character has at hand: to start by hand, by their triggers, or from
  * a point of a route.
  */
-macros?: Array<string>, };
+macros?: Array<string>, 
+/**
+ * Remembered Skills config per SP (or unmorphed class), keyed by `Player::portrait_icon`.
+ */
+skillsBySp?: { [key in number]: string }, 
+/**
+ * Automatically switch `skills` to the remembered config in `skills_by_sp` when SP changes.
+ */
+autoSwitchSkills?: boolean, };

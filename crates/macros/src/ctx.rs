@@ -265,6 +265,8 @@ pub struct Ctx {
     pub score: Mutex<Option<String>>,
     /// Keeps packet capture active while a macro checks quest state (`qstlist` / `qsti`).
     quest_listener: Mutex<Option<PacketListener>>,
+    /// Temporary bot config override while clearing a Time-Space (clears farming monster whitelist).
+    pub ts_combat_override: Mutex<Option<nosvibebot_configs::bot::BotConfig>>,
     cache: Mutex<Cache>,
 }
 
@@ -297,6 +299,7 @@ impl Ctx {
             starter: Mutex::default(),
             score: Mutex::default(),
             quest_listener: Mutex::default(),
+            ts_combat_override: Mutex::default(),
             cache: Mutex::default(),
         }
     }
@@ -454,8 +457,12 @@ impl Ctx {
         let Some(run) = &self.run else { return Err(LuaError::runtime("only a running macro can direct the bot")) };
         self.host.hold_bot(&self.client_id, &run.run_id, &run.name);
         run.held_bots.lock().unwrap().insert(self.client_id.clone());
-        if let Some(config) = run.bot_configs.get(&self.client_id) {
+        if let Some(config) = self.ts_combat_override.lock().unwrap().clone() {
+            self.host.override_bot(&self.client_id, Some(config));
+        } else if let Some(config) = run.bot_configs.get(&self.client_id) {
             self.host.override_bot(&self.client_id, Some(config.clone()));
+        } else {
+            self.host.override_bot(&self.client_id, None);
         }
         let directive = *self.directive.lock().unwrap();
         self.host.direct_bot(&self.client_id, directive);

@@ -5,8 +5,8 @@ use std::fmt::Write;
 use nosvibebot_configs::{
     bot::MonsterKind,
     macros::{
-        BotAction, CLEAR_SECONDS, CastTarget, Check, Cmp, GameRef, MacroCharacter, PathPoint, PromptChoice, SPAWN_SECONDS, Step,
-        TimeSpaceMode, character_key,
+        BotAction, CLEAR_SECONDS, CastTarget, Check, Cmp, GameRef, MacroCharacter, NpcQuestMode, PathPoint, PromptChoice, SPAWN_SECONDS,
+        Step, TimeSpaceMode, character_key,
     },
 };
 use nosvibebot_game::{BagType, packets::PacketDirection};
@@ -358,6 +358,22 @@ fn statement(out: &mut String, step: &Step, depth: usize, counter: &mut u32, rep
                 text(&format!("Could not run NPC action on {}", label(npc, "the NPC")))
             ),
         ),
+        Step::NpcQuests { npc, mode, max_quests } => {
+            let mode_str = match mode {
+                NpcQuestMode::Both => "both",
+                NpcQuestMode::TurnInOnly => "turn_in_only",
+                NpcQuestMode::AcceptOnly => "accept_only",
+            };
+            line(
+                out,
+                &format!(
+                    "if not dialogs.npc_quests({}, {{ mode = {}, max_quests = {max_quests} }}) then warn({}) end",
+                    vnum(npc),
+                    text(mode_str),
+                    text(&format!("Could not handle quests with {}", label(npc, "the NPC")))
+                ),
+            )
+        }
         Step::AnswerPrompt { choice, contains, timeout_seconds } => {
             let mut options = Vec::new();
             if *choice == PromptChoice::No {
@@ -473,6 +489,7 @@ fn check(check: &Check) -> String {
         Check::Dead { not } => negated(*not, "player.is_dead()"),
         Check::HasQuest { quest_id, not } => negated(*not, &format!("quests.has({quest_id})")),
         Check::QuestCompleted { quest_id, not } => negated(*not, &format!("quests.completed({quest_id})")),
+        Check::ActiveQuests { cmp, value } => compare("quests.count()", *cmp, *value),
         Check::Of { character, check: inner } => {
             // The names of the API become those of the other character inside.
             let names = MEMBER_NAMES.join(", ");

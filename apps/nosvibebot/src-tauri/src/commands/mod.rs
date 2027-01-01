@@ -82,6 +82,7 @@ pub fn handler() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
         app::discord,
         app::open_discord,
         app::set_minimize_to_tray,
+        app::set_bot_hotkey,
         app::set_anonymous_names,
         app::shuffle_names,
         app::choose_names,
@@ -96,6 +97,11 @@ pub fn handler() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
         tools::forget_tool,
         tools::tool_page,
         tools::open_tool_window,
+        tools::open_cctv_window,
+        tools::set_cctv_always_on_top,
+        tools::capture_client_preview,
+        tools::capture_client_frame,
+        tools::focus_client_window,
         subscriptions::subscribe,
         subscriptions::unsubscribe
     ]
@@ -146,7 +152,7 @@ mod tests {
             let windows = if capability["identifier"] == "mobbing-stats" {
                 serde_json::json!([super::plugins::MOBBING_STATS, super::plugins::MOBBING_CONTRIBUTION])
             } else {
-                serde_json::json!(["main"])
+                serde_json::json!(["main", "cctv"])
             };
             assert_eq!(capability["windows"], windows, "{}", path.display());
             assert!(capability.get("webviews").is_none(), "{}", path.display());

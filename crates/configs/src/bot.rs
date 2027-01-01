@@ -50,6 +50,29 @@ pub enum Condition {
     /// Skills only: the HP of the monster being attacked.
     TargetHpAbove(u8),
     TargetHpBelow(u8),
+    /// SP11/SP12 token count is at least this many (`ftpt 8 <gauge> <tokens>`).
+    TokensAtLeast(u8),
+    /// SP11/SP12 token count is strictly below this many.
+    TokensBelow(u8),
+    /// Requires at least this many SP tokens AND automatically casts the SP's token
+    /// enhancement mode skill (e.g. Mineral Injection `365`) first if the mode buff is
+    /// not active yet, so this skill fires enhanced.
+    EnhanceWithTokens(u8),
+}
+
+impl Condition {
+    /// Whether this condition depends on live SP token tracking (`ftpt 8` / `bf 1`).
+    pub const fn uses_tokens(self) -> bool {
+        matches!(self, Self::TokensAtLeast(_) | Self::TokensBelow(_) | Self::EnhanceWithTokens(_))
+    }
+}
+
+impl BotConfig {
+    /// Whether any enabled skill or item rule inspects SP tokens.
+    pub fn uses_tokens(&self) -> bool {
+        self.skills.iter().any(|r| r.enabled && r.conditions.iter().any(|c| c.uses_tokens()))
+            || self.items.iter().any(|r| r.enabled && r.conditions.iter().any(|c| c.uses_tokens()))
+    }
 }
 
 /// How the conditions of a rule combine. `Every` is a limit rather than a reason: it must
@@ -143,6 +166,11 @@ pub struct CombatConfig {
     pub attack_with_companions: bool,
     /// Whether bosses are left alone, whatever `filter` says.
     pub ignore_bosses: bool,
+    /// Without a route: when `true`, the bot stays near where it started and walks back to it;
+    /// when `false` (default, Free Roam), it fights nearby monsters and roams via A* to the
+    /// nearest allowed monster on the map without snapping back.
+    #[serde(default)]
+    pub stay_at_start: bool,
 }
 
 impl Default for CombatConfig {
@@ -155,6 +183,7 @@ impl Default for CombatConfig {
             select_target: true,
             attack_with_companions: false,
             ignore_bosses: false,
+            stay_at_start: false,
         }
     }
 }

@@ -206,6 +206,7 @@ impl MacroConfig {
                     Step::SendPacket { .. }
                     | Step::SkipDialogs { .. }
                     | Step::NpcRun { .. }
+                    | Step::NpcQuests { .. }
                     | Step::AnswerPrompt { .. }
                     | Step::InteractObject { .. }
                     | Step::ClaimQuestReward { .. }
@@ -318,7 +319,7 @@ fn permissions_of_lua(source: &str) -> Vec<Permission> {
     };
     let mut found = Vec::new();
     if calls("packets", &["send", "fake_receive"])
-        || calls("dialogs", &["skip"])
+        || calls("dialogs", &["skip", "npc_run", "npc_quests", "answer_prompt", "interact_object"])
         || calls("quests", &["claim_reward"])
         || calls("timespace", &["enter", "start", "pull_levers", "reward", "leave", "clear"])
     {
@@ -505,6 +506,24 @@ pub enum TimeSpaceMode {
     ClearAll,
     /// Only fight when portals are locked (or when collecting a required item); otherwise rush through open portals.
     RushToExit,
+}
+
+/// What [`Step::NpcQuests`] does when talking to a quest-giving NPC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum NpcQuestMode {
+    /// Turn in active/completed quests, claim pending rewards, then accept available quests up to `max_quests`.
+    #[default]
+    Both,
+    /// Only turn in active/completed quests and claim pending rewards.
+    TurnInOnly,
+    /// Only accept available quests up to `max_quests`.
+    AcceptOnly,
+}
+
+fn default_max_quests() -> u8 {
+    5
 }
 
 /// Which button of a confirmation prompt (`dlgi` / `dlg` / `qna` / `qnamli` / `rp`) to answer.
@@ -819,6 +838,17 @@ pub enum Step {
         npc: GameRef,
         command: String,
     },
+    /// Walks to a quest-giving NPC, reads its dialog quest buttons from `npctalk.dat`,
+    /// turns in active quests (`n_run 200 <qid>`), claims rewards, and accepts available
+    /// quests (`n_run 3006 <qid>`) up to `max_quests` simultaneous secondary quests (default 5).
+    #[serde(rename_all = "camelCase")]
+    NpcQuests {
+        npc: GameRef,
+        #[serde(default)]
+        mode: NpcQuestMode,
+        #[serde(default = "default_max_quests")]
+        max_quests: u8,
+    },
     /// Waits for a confirmation prompt (`dlgi` / `dlg` / `qna` / `qnamli` / `rp`) and answers Yes or No.
     #[serde(rename_all = "camelCase")]
     AnswerPrompt {
@@ -989,6 +1019,11 @@ pub enum Check {
         #[serde(default)]
         not: bool,
     },
+    /// Number of currently active quests in the character's quest log.
+    ActiveQuests {
+        cmp: Cmp,
+        value: u32,
+    },
     /// A check about another character of the macro, by its name.
     Of {
         character: String,
@@ -1142,5 +1177,30 @@ mod tests {
         assert!(config.character_problem().is_none());
         config.characters.push(MacroCharacter::new("character", Program::Steps { steps: Vec::new() }));
         assert!(config.character_problem().is_some());
+    }
+
+    #[test]
+    fn bundled_yaml_macros_deserialize_cleanly() {
+        #[derive(Deserialize)]
+        struct ExportedMacro {
+            name: String,
+            kind: String,
+            config: MacroConfig,
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../macros");
+        let mut count = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let parsed: ExportedMacro = serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+            assert!(!parsed.name.trim().is_empty(), "{} has empty name", path.display());
+            assert_eq!(parsed.kind, "macro", "{} is not a macro config", path.display());
+            assert!(parsed.config.character_problem().is_none(), "{}: {:?}", path.display(), parsed.config.character_problem());
+            count += 1;
+        }
+        assert!(count >= 1, "expected bundled macros in macros/, found {count}");
     }
 }
