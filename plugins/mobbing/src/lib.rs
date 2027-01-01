@@ -25,6 +25,7 @@ use serde::Deserialize;
 use session::{Session, SnapshotView};
 
 const REFRESH: Duration = Duration::from_secs(2);
+const RETRY_TICK: Duration = Duration::from_secs(1);
 const ENTITY_TIMEOUT: Duration = Duration::from_millis(750);
 
 pub fn plugin() -> impl Plugin {
@@ -81,26 +82,20 @@ impl Slot {
         }
         let mut refresh = tokio::time::interval(REFRESH);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut retry_tick = tokio::time::interval(RETRY_TICK);
+        retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
-                _ = refresh.tick() => {
-                    let before = character.game().context("The character left the game.")?;
-                    let entities = tokio::time::timeout(ENTITY_TIMEOUT, character.entities()).await;
-                    let after = character.game().context("The character left the game.")?;
+                _ = retry_tick.tick() => {
+                    let game = character.game().context("The character left the game.")?;
                     let due_retries = {
                         let mut session = self.session.lock().unwrap();
                         if *self.revision.borrow() == revision {
-                            session.observe(&after);
-                            if let Ok(Ok(entities)) = entities
-                                && before.map.id == after.map.id
-                            {
-                                session.learn(entities);
-                            }
-                            if session.running() && after.player.hp.percent > 0 {
+                            if session.running() && game.player.hp.percent > 0 {
                                 session.renewal.due_retries()
                             } else {
-                                if after.player.hp.percent == 0 {
+                                if game.player.hp.percent == 0 {
                                     session.renewal.disarm();
                                 } else {
                                     session.renewal.clear_retries();
@@ -119,10 +114,24 @@ impl Slot {
                         }
                     }
                 }
+                _ = refresh.tick() => {
+                    let before = character.game().context("The character left the game.")?;
+                    let entities = tokio::time::timeout(ENTITY_TIMEOUT, character.entities()).await;
+                    let after = character.game().context("The character left the game.")?;
+                    let mut session = self.session.lock().unwrap();
+                    if *self.revision.borrow() == revision {
+                        session.observe(&after);
+                        if let Ok(Ok(entities)) = entities
+                            && before.map.id == after.map.id
+                        {
+                            session.learn(entities);
+                        }
+                    }
+                }
                 batch = packets.next() => {
                     let batch = batch.context("The packet stream stopped. Resume the session to reconnect.")?;
                     let game = character.game().context("The character left the game.")?;
-                    let renew = {
+                    let (renew, wear_confirms) = {
                         let mut session = self.session.lock().unwrap();
                         if *self.revision.borrow() != revision {
                             continue;
@@ -131,9 +140,27 @@ impl Slot {
                         if game.player.hp.percent == 0 {
                             session.renewal.disarm();
                         }
+                        let mut confirms = Vec::new();
+                        if session.running() {
+                            for pkt in &batch.packets {
+                                if !pkt.injected
+                                    && pkt.direction == PacketDirection::Received
+                                    && let Some(cmd) = session.renewal.take_wear_confirm(&pkt.text)
+                                {
+                                    confirms.push(cmd);
+                                }
+                            }
+                        }
                         let candidates = session.take(character.id(), batch);
-                        if session.running() { candidates } else { Vec::new() }
+                        let renew = if session.running() { candidates } else { Vec::new() };
+                        (renew, confirms)
                     };
+                    for cmd in wear_confirms {
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        if let Err(error) = character.send_packet(PacketDirection::Sent, &cmd).await {
+                            character.host().warn(format!("Could not confirm Tarot wear `{cmd}`: {error:#}"));
+                        }
+                    }
                     for (key, previous) in renew {
                         if let Some(item) = ITEMS.iter().find(|item| item.item == key)
                             && let Err(error) = self.renew(character, item, previous).await
@@ -146,8 +173,63 @@ impl Slot {
         }
     }
 
+    async fn wait_for_item_window(&self) {
+        // Wait up to 3 short windows so our consumable `u_i` slips cleanly right after a cake/snack
+        // or previous consumable's ~1s server item-use lock clears.
+        for _ in 0..3 {
+            let wait = self.session.lock().unwrap().renewal.item_window_wait();
+            if wait.is_zero() {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     async fn renew(&self, character: &Character, item: &Consumable, previous: u32) -> Result<()> {
+        self.wait_for_item_window().await;
         let bags = character.inventory().await?;
+        if item.is_wearable() {
+            let find_wearable = |bags: &[nosvibebot_plugin_api::game::Bag]| {
+                bags.iter()
+                    .filter(|bag| bag.bag_type == BagType::Equipment)
+                    .flat_map(|bag| bag.items.iter())
+                    .filter(|stack| stack.quantity > 0 && item.contains(stack.vnum))
+                    .min_by_key(|stack| (stack.vnum != previous, stack.vnum != item.item))
+                    .map(|stack| (stack.slot, stack.vnum))
+            };
+            let mut target = find_wearable(&bags);
+            if target.is_none()
+                && let Some(sealed_vnum) = item.sealed_vnum()
+                && let Some(main_slot) = bags
+                    .iter()
+                    .filter(|bag| bag.bag_type == BagType::Main)
+                    .flat_map(|bag| bag.items.iter())
+                    .find(|stack| stack.quantity > 0 && stack.vnum == sealed_vnum)
+                    .map(|stack| stack.slot)
+            {
+                let unseal = format!("u_i 1 {} 1 {main_slot} 0 0 ", character.id());
+                character.send_packet(PacketDirection::Sent, unseal).await?;
+                self.session.lock().unwrap().renewal.note_item_packet_sent();
+                tokio::time::sleep(Duration::from_millis(550)).await;
+                let refreshed = character.inventory().await?;
+                target = find_wearable(&refreshed);
+            }
+            let Some((slot, vnum)) = target else {
+                self.session.lock().unwrap().renewal.clear_retry(item.item);
+                return Ok(());
+            };
+            let allowed = {
+                let session = self.session.lock().unwrap();
+                session.running() && session.renewal.can_renew(item)
+            };
+            if character.game().is_some_and(|game| game.player.hp.percent > 0) && allowed {
+                self.session.lock().unwrap().renewal.note_wear_sent(vnum);
+                character.send_packet(PacketDirection::Sent, format!("wear {slot} 0")).await?;
+                self.session.lock().unwrap().renewal.record_attempt(item.item, vnum);
+            }
+            return Ok(());
+        }
+
         let found = bags
             .iter()
             .flat_map(|bag| bag.items.iter().map(move |stack| (bag.bag_type, stack)))
@@ -158,9 +240,9 @@ impl Slot {
             self.session.lock().unwrap().renewal.clear_retry(item.item);
             return Ok(());
         };
-        let allowed = {
+        let (allowed, attempt) = {
             let session = self.session.lock().unwrap();
-            session.running() && session.renewal.can_renew(item)
+            (session.running() && session.renewal.can_renew(item), session.renewal.attempt_count(item.item))
         };
         if character.game().is_some_and(|game| game.player.hp.percent > 0) && allowed {
             let bag_num = match bag_type {
@@ -168,7 +250,9 @@ impl Slot {
                 BagType::Etc => Some(2u8),
                 _ => None,
             };
-            if item.uses_direct_packet()
+            // Direct `u_i` packet for confirmation-flagged items (Ancelloan, Fairy XP, etc.) AND as
+            // fallback on retries (>= 2) when client-side cake/animation locks swallow `use_item`.
+            if (item.uses_direct_packet() || attempt >= 2)
                 && let Some(bag_num) = bag_num
             {
                 let packet = format!("u_i 1 {} {bag_num} {slot} 0 0 ", character.id());
@@ -176,7 +260,7 @@ impl Slot {
             } else {
                 character.use_item(vnum).await?;
             }
-            self.session.lock().unwrap().renewal.record_renewal(item.item, vnum);
+            self.session.lock().unwrap().renewal.record_attempt(item.item, vnum);
         }
         Ok(())
     }
